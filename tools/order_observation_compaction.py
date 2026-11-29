@@ -108,15 +108,37 @@ def plan_observation_compaction(rows: Any, protected_ids: set[int]) -> Compactio
     return plan
 
 
-def _fetch_protected_ids(conn, schema: str) -> set[int]:
+def _fetch_protected_ids(conn, schema: str, *, fetch_size: int = 5000) -> set[int]:
     protected: set[int] = set()
+    evidence_keys = ["manual_resolutions", "resolved_evidence", "unassociated_evidence", "event_corrections_v1"]
     with conn.cursor() as cur:
-        for table in ("orders", "order_events"):
+        cur.execute(
+            f"SELECT document FROM {schema}.orders WHERE document ?| %s",
+            (evidence_keys,),
+        )
+        protected.update(collect_protected_observation_ids(row[0] for row in cur.fetchall()))
+    last_key: tuple[str, str, int] | None = None
+    while True:
+        params: list[Any] = []
+        cursor_sql = ""
+        if last_key is not None:
+            cursor_sql = "(account_type, account_id, event_seq) > (%s, %s, %s) AND "
+            params.extend(last_key)
+        params.extend((evidence_keys, "%observation_id%", fetch_size))
+        with conn.cursor() as cur:
             cur.execute(
-                f"SELECT document FROM {schema}.{table} WHERE document::text LIKE %s",
-                ("%observation_id%",),
+                f"SELECT account_type, account_id, event_seq, document FROM {schema}.order_events "
+                f"WHERE {cursor_sql}("
+                f"(jsonb_typeof(document) = 'object' AND document ?| %s) "
+                f"OR (jsonb_typeof(document) = 'array' AND document::text LIKE %s)"
+                f") ORDER BY account_type ASC, account_id ASC, event_seq ASC LIMIT %s",
+                tuple(params),
             )
-            protected.update(collect_protected_observation_ids(row[0] for row in cur.fetchall()))
+            batch = cur.fetchall()
+        if not batch:
+            break
+        protected.update(collect_protected_observation_ids(row[3] for row in batch))
+        last_key = (batch[-1][0], batch[-1][1], batch[-1][2])
     return protected
 
 

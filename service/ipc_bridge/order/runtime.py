@@ -313,6 +313,8 @@ class OrderRuntime:
                 self._runtime_require_ready()
                 self._runtime_smart_window(request)
                 created, document = self.repo.accept_order(request)
+            if created:
+                self.background.wake()
             self.logger("INFO", "Order accepted" if created else "Order replayed",
                         client_order_id=request["client_order_id"], order_id=document["order_id"])
             return (202 if created else 200), public_order(document, not created)
@@ -323,6 +325,7 @@ class OrderRuntime:
                 if self.stop_event.is_set():
                     raise OrderError(503, "ORDER_STOPPING", "order executor is stopping")
                 status, result = self.repo.request_cancel(request)
+            self.background.wake()
             self.logger("INFO", "Cancel request saved", client_order_id=request["client_order_id"],
                         cancel_request_id=request["cancel_request_id"], cancel_status=result.get("cancel_status"))
             return status, result
@@ -429,6 +432,7 @@ class OrderRuntime:
             return
         try:
             self.observations.put_nowait((kind, snapshot))
+            self.background.wake(replay=True)
         except queue.Full as exc:
             self._observation_failed(kind, "enqueue", exc, "OBSERVATION_QUEUE_FULL")
         except Exception as exc:
@@ -455,6 +459,7 @@ class OrderRuntime:
         self.observation_gap = True
         self.background.overflows += 1
         self.background.fact_generation += 1
+        self.background.wake(replay=True)
         try:
             details = qmt_exception_details(exc, default_code)
             self.logger("ERROR", "QMT observation failed", account_id=self.account_id,
@@ -490,4 +495,5 @@ class OrderRuntime:
     def stop(self):
         """停止受理立即返回；后台在 QMT 调用及结果收尾后释放本机锁。"""
         self.stop_event.set()
+        self.background.wake()
         self.background.start()

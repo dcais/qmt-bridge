@@ -100,6 +100,7 @@ class OrderService:
         runtime.history_coverage_complete = False
         runtime.background.fact_generation += 1
         runtime.background.next_round = 0
+        runtime.background.wake(replay=True)
 
     def observe_remote(self, kind, payload, boot_id=None, seq=None):
         """Return only after the existing repository transaction commits (ACK boundary)."""
@@ -110,6 +111,7 @@ class OrderService:
         committed = threading.Event()
         try:
             runtime.observations.put_nowait((kind, copy_json(payload), committed))
+            runtime.background.wake(replay=True)
         except queue.Full:
             self.report_gap()
             raise OrderError(503, 'OBSERVATION_QUEUE_FULL', 'callback persistence queue is full')

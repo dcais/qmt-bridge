@@ -75,8 +75,16 @@ class OrderBackground(object):
         self.db_thread = None
         self.idle = threading.Event()
         self.idle.set()
+        self.wake_event = threading.Event()
+        self.replay_needed = threading.Event()
+        self.replay_needed.set()
         self.logged_versions = {}
         self.busy = False
+
+    def wake(self, replay=False):
+        if replay:
+            self.replay_needed.set()
+        self.wake_event.set()
 
     def _log(self, level, message, **fields):
         try:
@@ -222,6 +230,7 @@ class OrderBackground(object):
                             if expired:
                                 result.update(status='ABORTED_NO_CALL', error={'code': 'ORDER_EXPIRED', 'message': 'Order expired before QMT call'})
                                 self.results.put_nowait(result)
+                                self.wake()
                                 count += 1
                                 continue
                             budget[kind] = budget.get(kind, 0) + 1
@@ -246,6 +255,7 @@ class OrderBackground(object):
                 self.qmt_ms = (r.clock() - call_start) * 1000
                 # 预留令牌保证队列不会满，QMT 线程从不等待消费者。
                 self.results.put_nowait(result)
+                self.wake()
                 count += 1
             return count
         finally:
@@ -342,8 +352,18 @@ class OrderBackground(object):
                         if was_result:
                             continue
                     if not r.stop_event.is_set() and initialized:
+                        self.wake_event.clear()
                         self._service()
-                    r.stop_event.wait(.005)
+                    if r.stop_event.is_set() or not self.results.empty() or not r.observations.empty():
+                        continue
+                    if self.round is not None or self.gap_stamp is not None:
+                        self.wake_event.wait(.005)
+                    else:
+                        now = r.clock()
+                        next_due = self.next_round if self.next_round > now else now + .25
+                        next_health = self.last_sample + 1.0 if self.last_sample else now
+                        wait_s = min(.25, max(.01, min(next_due, next_health) - now))
+                        self.wake_event.wait(wait_s)
                 except _ContinueMerge:
                     self.db_ready = True
                     if not r.stop_event.is_set():
@@ -376,7 +396,13 @@ class OrderBackground(object):
     def _service(self):
         """每个有界归并批次后提供一次后台派发/对账服务机会。"""
         r = self.r
-        r.repo.replay_pending_observations(limit=r.settings['reconcile_batch_size'])
+        if self.replay_needed.is_set():
+            self.replay_needed.clear()
+            try:
+                r.repo.replay_pending_observations(limit=r.settings['reconcile_batch_size'])
+            except Exception:
+                self.replay_needed.set()
+                raise
         if (r.observation_gap or self.fact_generation != self.handled_gap_generation) and self.gap_stamp is None:
             self.gap_stamp = iso_datetime()
             self.gap_generation = self.fact_generation
@@ -548,7 +574,9 @@ class OrderBackground(object):
             if r.clock() < self.next_round:
                 return
             self.round = dict(id=uuid.uuid4().hex, stage=0, waiting=False, complete=True,
-                              generation=self.fact_generation, cursor=None, frozen=False, live_complete=True)
+                              generation=self.fact_generation, cursor=None, frozen=False,
+                              live_complete=True, frozen_count=0)
+            self.replay_needed.set()
             self.last_reconcile_attempt_at = iso_datetime()
             self.next_reconcile_at = None
         current = self.round
@@ -556,6 +584,7 @@ class OrderBackground(object):
             batch = r.repo.begin_reconcile_batch(limit=r.settings['reconcile_batch_size'],
                                                  round_id=current['id'], cursor=current['cursor'],
                                                  interval_seconds=interval)
+            current['frozen_count'] = current.get('frozen_count', 0) + len(batch['orders'])
             # begin 返回的逐单尝试已经落库；只在此时发异步诊断日志。
             for document in batch['orders']:
                 self._log('INFO', 'RECONCILE_ATTEMPT', account_id=r.account_id,
@@ -585,8 +614,11 @@ class OrderBackground(object):
             return
         # 覆盖日期以 QMT 三份快照读完时为准；后续数据库分页不改变同一份快照的日期。
         current.setdefault('query_finished_at', iso_datetime())
-        batch = r.repo.reconcile_round_batch(current['id'], limit=r.settings['reconcile_batch_size'],
-                                             cursor=current['cursor'])
+        if current.get('frozen_count', 1) == 0:
+            batch = {'orders': [], 'next_cursor': None, 'has_more': False}
+        else:
+            batch = r.repo.reconcile_round_batch(current['id'], limit=r.settings['reconcile_batch_size'],
+                                                 cursor=current['cursor'])
         stamp = iso_datetime()
         today = parse_timestamp(current['query_finished_at']).astimezone(dt.timezone(dt.timedelta(hours=8))).date()
         # 查询跨越上海零点时，本轮三份快照可能来自不同日期，不能宣告完整。
@@ -610,9 +642,14 @@ class OrderBackground(object):
             retained = not covered and restore_terminal_reconciliation(copy_json(document))
             order_complete = (complete and covered) or retained
             finish_options = {'restore_terminal': True} if retained else {}
+            order_interval = interval
+            if not covered and not retained:
+                streak = int(document.get('reconcile_history_gap_count', 0))
+                order_interval = min(max(interval * (2 ** min(streak + 1, 10)), 300), 21600)
+                finish_options['history_gap'] = True
             checkpoint_applied = r.repo.finish_reconcile(
                 document['order_id'], document.get('reconcile_round_fact_version', -1),
-                order_complete, stamp, interval_seconds=interval, **finish_options)
+                order_complete, stamp, interval_seconds=order_interval, **finish_options)
             # False 表示查询期间事实已更新，旧快照未写入；不得记录为对账完成。
             outcome = ('STALE_FACT_VERSION' if not checkpoint_applied else
                        'RETAINED_TERMINAL' if retained else 'COMPLETE' if order_complete else 'INCOMPLETE')

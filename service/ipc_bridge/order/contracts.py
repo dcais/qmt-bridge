@@ -28,6 +28,7 @@ _contracts_etf_prefixes = {"SH": ("510", "511", "512", "513", "514", "515",
                                    "588", "589"), "SZ": ("159",), "BJ": ()}
 _contracts_max_qmt_int = 2147483647
 _contracts_max_qmt_float = Decimal(str(sys.float_info.max))
+MAX_BASKET_ITEMS = 200
 _contracts_sliced_fields = (
     "MaxOrderCount", "SinglePriceRange", "PriceRangeType", "PriceRangeValue",
     "PriceRangeRate", "SuperPriceType", "SuperPriceRate", "SuperPriceValue",
@@ -306,6 +307,8 @@ def normalize_order(payload, account_id):
             _contracts_error("sizing_type", "basket supports QUANTITY only", 422)
         if not isinstance(payload["items"], list) or not payload["items"]:
             _contracts_error("items", "must be a nonempty list")
+        if len(payload["items"]) > MAX_BASKET_ITEMS:
+            _contracts_error("items", "must contain at most {0} items".format(MAX_BASKET_ITEMS))
         seen_ids, seen_pairs = set(), set()
         result["items"] = []
         for item in payload["items"]:
@@ -381,6 +384,7 @@ def capabilities():
                                           "etf": {key: list(value) for key, value in _contracts_etf_prefixes.items()}},
             "symbol_prefixes_do_not_prove_listing": True,
             "quantity_range": [1, _contracts_max_qmt_int],
+            "max_basket_items": MAX_BASKET_ITEMS,
             "executions": {"DIRECT": {"required": ["type"]},
                            "SLICED": {"required": ["type", "mode", "params"],
                                       "modes": ["ALGO", "RANDOM"],

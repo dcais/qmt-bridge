@@ -38,11 +38,13 @@ class DeferredResult(object):
 class QmtRuntime(object):
     def __init__(self, role, bridge_id, account_id, pipe_name, execute,
                  endpoint_factory=PipeEndpoint, clock=time.monotonic,
-                 event_limit=4096, request_limit=100000, budget_ms=50):
+                 event_limit=4096, request_limit=100000, budget_ms=50,
+                 seen_grace_seconds=60.0):
         self.role, self.bridge_id, self.account_id = role, bridge_id, account_id
         self.pipe_name, self.execute = pipe_name, execute
         self.endpoint_factory, self.clock = endpoint_factory, clock
         self.event_limit, self.request_limit = event_limit, request_limit
+        self.seen_grace_seconds = float(seen_grace_seconds)
         self.budget = budget_ms / 1000.0
         self.boot_id = str(uuid.uuid4())
         self.endpoint = None
@@ -54,6 +56,7 @@ class QmtRuntime(object):
         self.events = collections.deque()
         self.sent_seq = 0
         self.seen = set()
+        self._seen_expiries = collections.OrderedDict()
         self.pending_ids = set()
         self.request_context = {}
         self.inbox = collections.deque()
@@ -107,6 +110,20 @@ class QmtRuntime(object):
             self.events.append({'type': 'event', 'seq': self.seq,
                                 'event': event, 'payload': payload})
 
+    def _prune_seen(self, now=None):
+        now = time.time() if now is None else now
+        while self._seen_expiries:
+            oldest_id = next(iter(self._seen_expiries))
+            if self._seen_expiries[oldest_id] > now:
+                break
+            del self._seen_expiries[oldest_id]
+            self.seen.discard(oldest_id)
+        if len(self.seen) >= self.request_limit:
+            expired = [ident for ident, prune_at in self._seen_expiries.items() if prune_at <= now]
+            for ident in expired:
+                del self._seen_expiries[ident]
+                self.seen.discard(ident)
+
     def _request(self, frame):
         request_id = frame.get('request_id')
         if not isinstance(request_id, str) or not request_id:
@@ -118,14 +135,17 @@ class QmtRuntime(object):
         try:
             if request_id in self.pending_ids:
                 raise RuntimeError('DUPLICATE_REQUEST')
+            expires_at = frame.get('expires_at')
+            if isinstance(expires_at, bool) or not isinstance(expires_at, (int, float)) or time.time() >= expires_at:
+                raise RuntimeError('REQUEST_EXPIRED')
             if method in ('order.submit', 'order.prepare_step', 'order.cancel_action'):
+                self._prune_seen()
                 if request_id in self.seen:
                     raise RuntimeError('DUPLICATE_REQUEST')
                 if len(self.seen) >= self.request_limit:
                     raise RuntimeError('REQUEST_CAPACITY_EXHAUSTED')
                 self.seen.add(request_id)
-            if not isinstance(frame.get('expires_at'), (int, float)) or time.time() >= frame['expires_at']:
-                raise RuntimeError('REQUEST_EXPIRED')
+                self._seen_expiries[request_id] = expires_at + self.seen_grace_seconds
             method, params = frame.get('method'), frame.get('params', {})
             if not isinstance(method, str) or not isinstance(params, dict):
                 raise RuntimeError('INVALID_REQUEST')
@@ -261,7 +281,7 @@ class QmtRuntime(object):
             self._send({'type': 'authority_challenge', 'challenge_id': self.challenge_id})
         if now >= self.next_heartbeat:
             self._send({'type': 'heartbeat', 'ready': True, 'authority_ready': self.authority is not None and now < self.authority_until and not self.gap, 'qmt_ms': (self.clock() - started) * 1000,
-                        'gap': self.gap, 'capabilities': self.capabilities})
+                        'gap': self.gap, 'seen_count': len(self.seen), 'capabilities': self.capabilities})
             if self.gap:
                 self._send({'type': 'event_gap', 'seq': self.seq})
             self.next_heartbeat = now + 0.25

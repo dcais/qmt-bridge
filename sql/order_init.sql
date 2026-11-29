@@ -46,6 +46,11 @@ CREATE TABLE IF NOT EXISTS "qmt_order".qmt_observations (
 CREATE UNIQUE INDEX IF NOT EXISTS qmt_observation_content ON "qmt_order".qmt_observations(account_type,account_id,observation_hash)
  WHERE observation_hash IS NOT NULL;
 CREATE INDEX IF NOT EXISTS qmt_observations_pending ON "qmt_order".qmt_observations(account_type,account_id,applied);
+CREATE INDEX IF NOT EXISTS order_active_v1 ON "qmt_order".orders(account_type,account_id,order_id) WHERE active;
+CREATE INDEX IF NOT EXISTS order_unknown_v1 ON "qmt_order".orders(account_type,account_id) WHERE submission_status='UNKNOWN';
+CREATE INDEX IF NOT EXISTS order_reconcile_round_v1 ON "qmt_order".orders(account_type,account_id,(document->>'last_reconcile_round'),order_id) WHERE reconcile_pending;
+CREATE INDEX IF NOT EXISTS qmt_observations_unapplied_v1 ON "qmt_order".qmt_observations(account_type,account_id,observation_id) WHERE NOT applied;
+CREATE INDEX IF NOT EXISTS qmt_observations_order_v1 ON "qmt_order".qmt_observations(account_type,account_id,order_id,observation_id) WHERE order_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS "qmt_order".order_items (
  account_type text NOT NULL, account_id text NOT NULL, order_id text NOT NULL,

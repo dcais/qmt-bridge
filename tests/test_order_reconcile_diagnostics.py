@@ -152,6 +152,7 @@ class ReconcileDiagnosticsTests(unittest.TestCase):
                        for key, stamp, version in [('old', '2000-01-01T00:00:00+00:00', 2),
                                                    ('today', self.now.isoformat(), 3)]],
             'next_cursor': None, 'has_more': False}
+        self.repo.begin_reconcile_batch.return_value = self.repo.reconcile_round_batch.return_value
         self._finish_round()
         self.assertEqual(self.qmt.calls, [('acct-01', 'STOCK', kind) for kind in ('task', 'order', 'deal')])
         self.assertEqual([call[0][:3] for call in self.repo.finish_reconcile.call_args_list],
@@ -203,6 +204,7 @@ class ReconcileDiagnosticsTests(unittest.TestCase):
         docs = [{'order_id': key, 'submission_status': 'CONFIRMED',
                  'created_at': self.now.isoformat(), 'reconcile_round_fact_version': 1}
                 for key in ('one', 'two')]
+        self.repo.begin_reconcile_batch.return_value = {'orders': docs, 'next_cursor': None, 'has_more': False}
         self.repo.reconcile_round_batch.side_effect = [
             {'orders': docs[:1], 'next_cursor': 'one', 'has_more': True},
             {'orders': docs[1:], 'next_cursor': None, 'has_more': False}]
@@ -235,6 +237,7 @@ class ReconcileDiagnosticsTests(unittest.TestCase):
                         'created_at': self.now.isoformat(),
                         'reconcile_round_fact_version': 3}],
             'next_cursor': None, 'has_more': False}
+        self.repo.begin_reconcile_batch.return_value = self.repo.reconcile_round_batch.return_value
         self._finish_round()
         self.repo.finish_reconcile.assert_called_once()
         self.assertEqual(self.repo.finish_reconcile.call_args[0][:3], ('one', 3, True))

@@ -29,18 +29,18 @@ def download_task_public(task):
 def create_download_task(state, params):
     with state.download_tasks_lock:
         while len(state.download_tasks) >= MAX_DOWNLOAD_TASKS:
-            evicted = False
-            for task_id, task in list(state.download_tasks.items()):
-                if task["status"] in ("completed", "failed"):
-                    del state.download_tasks[task_id]
-                    evicted = True
-                    break
-            if not evicted:
+            evict_id = next(
+                (task_id for task_id, task in state.download_tasks.items()
+                 if task["status"] in ("completed", "failed")),
+                None,
+            )
+            if evict_id is None:
                 raise FeedError(
                     429,
                     "DOWNLOAD_TASKS_FULL",
                     "download task cache is full",
                 )
+            del state.download_tasks[evict_id]
 
         task_id = "download-{0}".format(uuid.uuid4().hex)
         now = time.time()

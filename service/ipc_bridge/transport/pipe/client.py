@@ -27,6 +27,7 @@ class BridgeLink:
         self.last_heartbeat = 0
         self.peer_ready = False
         self.last_error = None
+        self.peer_seen_count = None
         self.gap = False
         self.peer_gap = False
         self._gap_pending = None
@@ -41,6 +42,8 @@ class BridgeLink:
         self._events = queue.Queue(4096)
         self._event_seen = set()
         self._acked = {}
+        self._ack_sent = {}
+        self._ack_dirty = False
         self._stop = threading.Event()
         self._thread = self._event_thread = None
         self._endpoint = None
@@ -60,7 +63,7 @@ class BridgeLink:
                         heartbeat_age_seconds=(round(time.monotonic() - self.last_heartbeat, 3)
                                                if self.last_heartbeat else None),
                         pending_requests=len(self._pending), pending_events=self._events.qsize(),
-                        error_code=self.last_error,
+                        error_code=self.last_error, seen_count=self.peer_seen_count,
                         logging={"sink": "console", "file_logging": False})
 
     @property
@@ -167,6 +170,14 @@ class BridgeLink:
             self._ever_connected = True
             self.boot_id = frame["boot_id"]
             self.peer_gap = False
+            self.peer_seen_count = None
+            self._ack_sent.pop(self.boot_id, None)
+            self._ack_dirty = False
+            if len(self._acked) > 16:
+                for stale in list(self._acked):
+                    if stale != self.boot_id and len(self._acked) > 16:
+                        self._acked.pop(stale, None)
+                        self._ack_sent.pop(stale, None)
             self.session_id = uuid.uuid4().hex
             self.capabilities = frame.get("capabilities", {})
             self._endpoint.send(dict(type="welcome", protocol=1, role=self.role,
@@ -180,6 +191,8 @@ class BridgeLink:
             self.last_heartbeat = time.monotonic()
             self.peer_ready = frame.get("ready") is True
             self.peer_gap = frame.get("gap") is True
+            if "seen_count" in frame:
+                self.peer_seen_count = frame.get("seen_count")
             self.capabilities = frame.get("capabilities", self.capabilities)
             self.last_error = None
             if frame.get("gap") and not self.gap:
@@ -234,7 +247,10 @@ class BridgeLink:
                                                        boot_id=boot_id, seq=seq)))
             except queue.Full:
                 # The peer retains the event. Retry its ACK on the next pump.
-                pass
+                self._ack_dirty = True
+            else:
+                self._ack_sent[boot_id] = max(self._ack_sent.get(boot_id, 0), seq)
+                self._ack_dirty = False
 
     def _event_loop(self):
         while not self._stop.is_set():
@@ -286,9 +302,10 @@ class BridgeLink:
                                 if p is None or p["done"].is_set() or time.monotonic() >= p["deadline"]:
                                     continue
                         self._endpoint.send(frame)
-                    # ACKs are cumulative and cheap; retry if a prior enqueue was full.
-                    if self.boot_id in self._acked and self.session_id:
-                        self._queue_ack(self.boot_id, self._acked[self.boot_id])
+                    # ACKs are cumulative; send only on advance, reconnect, or prior queue-full retry.
+                    acked = self._acked.get(self.boot_id, 0)
+                    if acked and self.session_id and (self._ack_dirty or self._ack_sent.get(self.boot_id, 0) < acked):
+                        self._queue_ack(self.boot_id, acked)
                 except Exception as exc:
                     self._disconnect(exc)
                     next_open = time.monotonic() + .1

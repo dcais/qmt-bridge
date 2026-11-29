@@ -768,7 +768,8 @@ class PostgresRepositoryTests(unittest.TestCase):
                 break
             self.assertIsNotNone(page["next_cursor"])
             cursor = page["next_cursor"]
-        self.assertEqual(pages, 4)
+        # Settled terminal orders are filtered out in SQL via (active=true OR reconcile_pending=true).
+        self.assertEqual(pages, 2)
         self.assertEqual(marked, 2)
         for doc in settled[:2]:
             current = self.repo.get_by_id(doc["order_id"])

@@ -1,10 +1,12 @@
 # -*- coding: utf-8 -*-
 """PostgreSQL 订单事实库；事务头锁同时保护投影和连续事件游标。Last modified: 2026-10-11。"""
+import collections
 import hashlib
 import json
 import math
 import re
 import threading
+import time
 import uuid
 from datetime import timedelta
 
@@ -29,7 +31,7 @@ repo_CHILD_TABLES = {"order_items": "items", "execution_attempts": "attempts",
 repo_RECONCILE_CHECKPOINT_FIELDS = frozenset((
     "version", "updated_at", "last_reconcile_round", "reconcile_round_fact_version",
     "last_reconcile_attempt_at", "last_reconciled_at", "reconcile_due_at",
-    "reconcile_priority", "reconcile_requested"))
+    "reconcile_priority", "reconcile_requested", "reconcile_history_gap_count"))
 
 
 def repo_reconcile_state(doc):
@@ -122,6 +124,11 @@ class PostgresRepository(object):
         self.repo_executor_lost = False
         self.repo_executor_mutex = threading.RLock()
         self.repo_pending_cursor = 0
+        self._pool = collections.deque()
+        self._pool_lock = threading.Lock()
+        self._pool_max_size = max(1, int(config.get("pg_pool_max_size", 8)))
+        self._pool_max_age = float(config.get("pg_pool_max_age_seconds", 300))
+        self._schema_cache = None
         # PostgreSQL advisory lock 本身已隔离数据库，不把可别名的连接参数混入锁键。
         lock_scope = [config.get("pg_schema", "qmt_order"),
                       self.account_type, self.account_id]
@@ -167,42 +174,135 @@ class PostgresRepository(object):
                 pass
             raise repo_error() from None
 
-    def repo_run(self, callback, mutation=False):
-        conn = self.repo_connect()
+    @staticmethod
+    def _conn_closed(conn):
+        closed = getattr(conn, "closed", 0)
+        return isinstance(closed, (bool, int)) and bool(closed)
+
+    def _acquire_connection(self):
+        stale = []
+        now = time.monotonic()
+        with self._pool_lock:
+            while self._pool:
+                conn, created_at = self._pool.popleft()
+                if self._conn_closed(conn) or now - created_at >= self._pool_max_age:
+                    stale.append(conn)
+                    continue
+                break
+            else:
+                conn = None
+                created_at = 0.0
+        for dead in stale:
+            try:
+                dead.close()
+            except Exception:
+                pass
+        if conn is not None:
+            return conn, created_at, True
+        return self.repo_connect(), time.monotonic(), False
+
+    def _release_connection(self, conn, created_at, broken=False):
+        if conn is None:
+            return
+        if broken or self._conn_closed(conn) or time.monotonic() - created_at >= self._pool_max_age:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return
+        with self._pool_lock:
+            if len(self._pool) < self._pool_max_size:
+                self._pool.append((conn, created_at))
+                return
         try:
-            cur = conn.cursor()
-            if mutation:
-                cur.execute("SELECT event_seq FROM " + self.repo_s +
-                            ".account_runtime WHERE account_type=%s AND account_id=%s FOR UPDATE", self.repo_scope)
-                if cur.fetchone() is None:
-                    raise OrderError(503, "SCHEMA_NOT_READY", "account runtime record is missing; restart the bridge")
-            result = callback(cur)
-            try:
-                conn.commit()
-            except Exception:
-                raise repo_error("PERSISTENCE_OUTCOME_UNKNOWN") from None
-            return result
-        except OrderError:
-            try:
-                conn.rollback()
-            except Exception:
-                pass
-            raise
+            conn.close()
         except Exception:
-            try:
-                conn.rollback()
-            except Exception:
-                pass
-            raise repo_error() from None
-        finally:
+            pass
+
+    def _close_pool(self):
+        with self._pool_lock:
+            conns = list(self._pool)
+            self._pool.clear()
+        for conn, _ in conns:
             try:
                 conn.close()
             except Exception:
                 pass
 
+    def repo_run(self, callback, mutation=False):
+        conn, created_at, reused = self._acquire_connection()
+        cur = None
+        broken = False
+        try:
+            try:
+                cur = conn.cursor()
+                if mutation:
+                    cur.execute("SELECT event_seq FROM " + self.repo_s +
+                                ".account_runtime WHERE account_type=%s AND account_id=%s FOR UPDATE", self.repo_scope)
+                    if cur.fetchone() is None:
+                        raise OrderError(503, "SCHEMA_NOT_READY", "account runtime record is missing; restart the bridge")
+            except OrderError:
+                raise
+            except Exception:
+                if not reused:
+                    raise
+                if cur is not None:
+                    try:
+                        cur.close()
+                    except Exception:
+                        pass
+                    cur = None
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                conn = None
+                conn = self.repo_connect()
+                created_at = time.monotonic()
+                cur = conn.cursor()
+                if mutation:
+                    cur.execute("SELECT event_seq FROM " + self.repo_s +
+                                ".account_runtime WHERE account_type=%s AND account_id=%s FOR UPDATE", self.repo_scope)
+                    if cur.fetchone() is None:
+                        raise OrderError(503, "SCHEMA_NOT_READY", "account runtime record is missing; restart the bridge")
+            result = callback(cur)
+            try:
+                conn.commit()
+            except Exception:
+                broken = True
+                self._schema_cache = None
+                raise repo_error("PERSISTENCE_OUTCOME_UNKNOWN") from None
+            return result
+        except OrderError:
+            if conn is not None:
+                try:
+                    conn.rollback()
+                except Exception:
+                    broken = True
+            raise
+        except Exception:
+            broken = True
+            self._schema_cache = None
+            if conn is not None:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+            raise repo_error() from None
+        finally:
+            if cur is not None:
+                try:
+                    cur.close()
+                except Exception:
+                    pass
+            if conn is not None:
+                self._release_connection(conn, created_at, broken=broken)
+
     def check_schema(self):
         """只检查既有表结构和版本；账户记录由策略启动时自动补齐。"""
-        return self.repo_run(lambda cur: repo_check_storage_schema(cur, self.repo_s, None))
+        result = self.repo_run(lambda cur: repo_check_storage_schema(cur, self.repo_s, None))
+        self._schema_cache = dict(result)
+        return result
 
     def ensure_account_runtime(self):
         """按启动账户幂等插入运行记录；冲突时保留事件序号、主机和执行代次。"""
@@ -214,14 +314,20 @@ class PostgresRepository(object):
         # 首次运行尚无可锁的账户行，依靠主键和 ON CONFLICT 处理并发创建。
         return self.repo_run(ensure)
 
-    def health(self):
-        result = self.check_schema()
+    def health(self, verify_schema=False):
+        if verify_schema or self._schema_cache is None:
+            result = self.check_schema()
+        else:
+            result = dict(self._schema_cache)
         # 健康请求可能从 HTTP/DB 线程发起；专用 advisory 会话仅由后台所有者检查。
         result["executor"] = self.repo_executor is not None and not self.repo_executor_lost
         def unknown_count(cur):
-            cur.execute("SELECT count(*) FILTER (WHERE submission_status='UNKNOWN'),"
-                        "count(*) FILTER (WHERE reconcile_pending) FROM " + self.repo_s +
-                        ".orders WHERE account_type=%s AND account_id=%s", self.repo_scope)
+            cur.execute("SELECT "
+                        "(SELECT count(*) FROM " + self.repo_s +
+                        ".orders WHERE account_type=%s AND account_id=%s AND submission_status='UNKNOWN'),"
+                        "(SELECT count(*) FROM " + self.repo_s +
+                        ".orders WHERE account_type=%s AND account_id=%s AND reconcile_pending=true)",
+                        self.repo_scope + self.repo_scope)
             return cur.fetchone()
         result["unknown_order_count"], result["pending_count"] = self.repo_run(unknown_count)
         return result
@@ -299,6 +405,7 @@ class PostgresRepository(object):
 
     def close(self):
         self.release_executor()
+        self._close_pool()
 
     def repo_load(self, cur, value, by_client=False, lock=False):
         column = "client_order_id" if by_client else "order_id"
@@ -314,7 +421,8 @@ class PostgresRepository(object):
 
     def repo_save(self, cur, doc, event_type, fresh=False, fact_source=None, child_fields=None, bump_version=True):
         # 先验证旧状态及所有目标投影；任何不一致均在本事务中拒绝。
-        selected = set(repo_CHILD_TABLES.values()) if child_fields is None else set(child_fields)
+        explicit_children = child_fields is not None
+        selected = set(repo_CHILD_TABLES.values()) if not explicit_children else set(child_fields)
         if not selected.issubset(set(repo_CHILD_TABLES.values())):
             raise repo_inconsistent("unknown child collection")
         if not bump_version and (event_type is not None or selected):
@@ -328,6 +436,9 @@ class PostgresRepository(object):
             if (repo_record_time(doc.get("created_at")) != repo_record_time(old_row[1]) or
                     repo_record_time(previous.get("created_at")) != repo_record_time(old_row[1])):
                 raise repo_inconsistent("order creation timestamp changed")
+            if not explicit_children:
+                selected = {field for field in repo_CHILD_TABLES.values()
+                            if doc.get(field, []) != previous.get(field, [])}
         else:
             repo_record_time(doc.get("created_at"))
             if selected != set(repo_CHILD_TABLES.values()):
@@ -342,27 +453,38 @@ class PostgresRepository(object):
                     raise repo_inconsistent("unselected child collection changed: " + field)
                 continue
             indexed = repo_child_records(field, target)
-            cur.execute("SELECT record_id,document,created_at FROM " + self.repo_s + "." + table +
-                        " WHERE account_type=%s AND account_id=%s AND order_id=%s",
-                        self.repo_scope + (doc["order_id"],))
-            old_records = {}
-            for record_id, payload, created_at in cur.fetchall():
-                old = repo_json(payload)
-                record_id = str(record_id)
-                if old.get("record_id") != record_id or repo_record_time(old.get("created_at")) != repo_record_time(created_at):
-                    raise repo_inconsistent("child metadata differs from projection: " + field)
+            prior_records = repo_child_records(field, previous.get(field, [])) if previous else {}
+            for record_id, old in prior_records.items():
                 if record_id not in indexed:
                     raise repo_inconsistent("existing child record removed: " + field)
                 incoming = indexed[record_id]
-                if repo_record_time(incoming["created_at"]) != repo_record_time(created_at):
+                if repo_record_time(incoming["created_at"]) != repo_record_time(old["created_at"]):
                     raise repo_inconsistent("child creation timestamp changed: " + field)
                 if incoming.get(id_keys[field]) != old.get(id_keys[field]):
                     raise repo_inconsistent("child business identifier changed: " + field)
-                old_records[record_id] = old
-            prior_records = repo_child_records(field, previous.get(field, [])) if previous else {}
-            if old_records != prior_records:
-                raise repo_inconsistent("child projection differs from order document: " + field)
-            prepared[table] = indexed
+            delta = {record_id: record for record_id, record in indexed.items()
+                     if prior_records.get(record_id) != record}
+            modified_ids = [record_id for record_id in delta if record_id in prior_records]
+            if modified_ids:
+                cur.execute("SELECT record_id,document,created_at FROM " + self.repo_s + "." + table +
+                            " WHERE account_type=%s AND account_id=%s AND order_id=%s AND record_id = ANY(%s::uuid[])",
+                            self.repo_scope + (doc["order_id"], modified_ids))
+                old_records = {}
+                for record_id, payload, created_at in cur.fetchall():
+                    old = repo_json(payload)
+                    record_id = str(record_id)
+                    if old.get("record_id") != record_id or repo_record_time(old.get("created_at")) != repo_record_time(created_at):
+                        raise repo_inconsistent("child metadata differs from projection: " + field)
+                    incoming = delta[record_id]
+                    if repo_record_time(incoming["created_at"]) != repo_record_time(created_at):
+                        raise repo_inconsistent("child creation timestamp changed: " + field)
+                    if incoming.get(id_keys[field]) != old.get(id_keys[field]):
+                        raise repo_inconsistent("child business identifier changed: " + field)
+                    old_records[record_id] = old
+                expected_records = {record_id: prior_records[record_id] for record_id in modified_ids}
+                if old_records != expected_records:
+                    raise repo_inconsistent("child projection differs from order document: " + field)
+            prepared[table] = delta
         doc.setdefault("fact_version", 0)
         doc.setdefault("last_reconcile_attempt_at", None)
         doc.setdefault("reconcile_due_at", repo_EPOCH)
@@ -373,6 +495,7 @@ class PostgresRepository(object):
             # fact_version 是外部异步事实代次；本轮 QMT 查询归并只改变普通文档版本。
             if event_type != "QMT_OBSERVATION" or fact_source not in ("query", "history"):
                 doc["fact_version"] += 1
+                doc.pop("reconcile_history_gap_count", None)
             doc["reconcile_requested"] = True
             doc["reconcile_pending"] = True
             doc["reconcile_priority"] = True
@@ -830,14 +953,14 @@ class PostgresRepository(object):
                 after = " AND order_id>%s"
                 params += (str(cursor),)
             cur.execute("SELECT document FROM " + self.repo_s + ".orders WHERE account_type=%s AND account_id=%s "
-                        "AND document->>'last_reconcile_round'=%s" + after + " ORDER BY order_id LIMIT %s",
+                        "AND reconcile_pending=true AND document->>'last_reconcile_round'=%s" + after + " ORDER BY order_id LIMIT %s",
                         params + (limit + 1,))
             docs = [repo_json(row[0]) for row in cur.fetchall()]
             return {"orders": docs[:limit], "next_cursor": docs[limit - 1]["order_id"] if len(docs) > limit else None,
                     "has_more": len(docs) > limit}
         return self.repo_run(listing)
 
-    def finish_reconcile(self, order_id, expected_fact_version, complete, stamp=None, interval_seconds=30, restore_terminal=False):
+    def finish_reconcile(self, order_id, expected_fact_version, complete, stamp=None, interval_seconds=30, restore_terminal=False, history_gap=False):
         """旧快照只能记录尝试，不能清除其后回报/缺口设下的门闩。"""
         if isinstance(interval_seconds, bool) or not isinstance(interval_seconds, int) or not 1 <= interval_seconds <= 2147483647:
             raise ValueError("reconcile interval must be a positive integer")
@@ -851,6 +974,10 @@ class PostgresRepository(object):
                     return False
             else:
                 mark_reconciled(doc, complete=complete, now=stamp)
+            if complete:
+                doc.pop("reconcile_history_gap_count", None)
+            elif history_gap:
+                doc["reconcile_history_gap_count"] = int(doc.get("reconcile_history_gap_count", 0)) + 1
             doc["reconcile_due_at"] = iso_datetime(utc_now() + timedelta(seconds=interval_seconds))
             doc["reconcile_priority"] = False
             changed_children = tuple(field for field in repo_CHILD_TABLES.values()
@@ -883,6 +1010,7 @@ class PostgresRepository(object):
                 params += (str(cursor),)
             cur.execute("SELECT order_id,document FROM " + self.repo_s +
                         ".orders WHERE account_type=%s AND account_id=%s "
+                        "AND (active=true OR reconcile_pending=true) "
                         "AND (submission_status NOT IN ('QUEUED','CANCELLED_LOCAL','EXPIRED','REJECTED') "
                         "OR document->'qmt_orders'<>'[]'::jsonb OR document->'qmt_tasks'<>'[]'::jsonb "
                         "OR document->'fills'<>'[]'::jsonb)" + after + " ORDER BY order_id LIMIT %s FOR UPDATE",
@@ -903,7 +1031,7 @@ class PostgresRepository(object):
                     doc.get("sync_status") == "INCOMPLETE"
                     and doc.get("reconcile_pending")
                     and doc.get("reconcile_requested")
-                    and doc.get("unassociated_evidence")
+                    and (doc.get("unassociated_evidence") or int(doc.get("reconcile_history_gap_count", 0)) > 0)
                 ):
                     self.repo_save(cur, doc, None, child_fields=(), bump_version=False)
                     continue
@@ -1066,6 +1194,7 @@ class PostgresRepository(object):
                 after = " AND order_id>%s"
                 params += (str(cursor),)
             cur.execute("SELECT document FROM " + self.repo_s + ".orders WHERE account_type=%s AND account_id=%s "
+                        "AND (active=true OR reconcile_pending=true OR submission_status IN ('QUEUED','SUBMITTING'))"
                         + after + " ORDER BY order_id LIMIT %s FOR UPDATE", params + (limit + 1,))
             docs = [repo_json(row[0]) for row in cur.fetchall()]
             count = 0

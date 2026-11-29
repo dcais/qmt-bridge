@@ -202,7 +202,8 @@ def create_app(config=None, host=None):
             return error_response(503, "PERSISTENCE_UNAVAILABLE" if method in ORDER_METHODS else "QMT_ERROR",
                                   "bridge could not complete the request")
         finally:
-            host.log("INFO", "Request finished", request_id=request_id, method=method,
+            level = "DEBUG" if method == "health" and status < 400 else "INFO"
+            host.log(level, "Request finished", request_id=request_id, method=method,
                      status=status, elapsed_ms=round((time.monotonic() - began) * 1000, 2))
 
     # Preserve repeated/trailing slash normalization, without FastAPI redirects.

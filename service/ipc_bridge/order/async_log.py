@@ -17,10 +17,13 @@ class AsyncOrderLogger(object):
     _MAX_TEXT = 1024
     _DIAGNOSTIC_LIMITS = {"traceback": 16384, "error_message": 4096}
 
-    def __init__(self, log_directory, capacity=2048, sink=None):
+    def __init__(self, log_directory, capacity=2048, sink=None, retention_days=30):
         if isinstance(capacity, bool) or not isinstance(capacity, int) or capacity < 1:
             raise ValueError("log capacity must be a positive integer")
+        if retention_days is not None and (isinstance(retention_days, bool) or not isinstance(retention_days, int) or retention_days < 0):
+            raise ValueError("retention_days must be a non-negative integer or None")
         self.log_directory = log_directory
+        self._retention_days = retention_days
         self._queue = order_log_queue.Queue(maxsize=capacity)
         self._sink = sink
         self._state_lock = order_log_threading.Lock()
@@ -31,6 +34,8 @@ class AsyncOrderLogger(object):
         self._dropped = 0
         self._write_errors = 0
         self._sampled_at = None
+        self._file = None
+        self._file_day = None
 
     @classmethod
     def _plain(cls, value, limit=None):
@@ -155,6 +160,37 @@ class AsyncOrderLogger(object):
         with self._state_lock:
             self._sampled_at = now
 
+    def _close_file(self):
+        stream = self._file
+        self._file = None
+        self._file_day = None
+        if stream is not None:
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+    def _prune_old_logs(self, current_day):
+        if not self._retention_days:
+            return
+        try:
+            today = order_log_datetime.datetime.strptime(current_day, "%Y-%m-%d").date()
+            cutoff = today - order_log_datetime.timedelta(days=self._retention_days)
+            for name in order_log_os.listdir(self.log_directory):
+                if len(name) != 20 or not name.startswith("order-") or not name.endswith(".log"):
+                    continue
+                try:
+                    file_day = order_log_datetime.datetime.strptime(name[6:-4], "%Y-%m-%d").date()
+                except ValueError:
+                    continue
+                if file_day < cutoff:
+                    try:
+                        order_log_os.remove(order_log_os.path.join(self.log_directory, name))
+                    except OSError:
+                        pass
+        except Exception:
+            pass
+
     def _write_default(self, record):
         line = "{0} [{1}] {2}".format(record["timestamp"], record["level"], record["message"])
         if record["fields"]:
@@ -165,11 +201,18 @@ class AsyncOrderLogger(object):
         except Exception:
             self._write_failed()
         try:
-            order_log_os.makedirs(self.log_directory, exist_ok=True)
-            path = order_log_os.path.join(self.log_directory, "order-" + record["day"] + ".log")
-            with open(path, "a", encoding="utf-8") as output:
-                output.write(line + "\n")
+            day = record["day"]
+            if self._file is None or self._file_day != day:
+                self._close_file()
+                order_log_os.makedirs(self.log_directory, exist_ok=True)
+                self._prune_old_logs(day)
+                path = order_log_os.path.join(self.log_directory, "order-" + day + ".log")
+                self._file = open(path, "a", encoding="utf-8")
+                self._file_day = day
+            self._file.write(line + "\n")
+            self._file.flush()
         except Exception:
+            self._close_file()
             self._write_failed()
 
     def _write_failed(self):
@@ -204,6 +247,7 @@ class AsyncOrderLogger(object):
                     self._queue.task_done()
                     self._sample()
         finally:
+            self._close_file()
             with self._state_lock:
                 self._running = False
                 self._stopped = True
