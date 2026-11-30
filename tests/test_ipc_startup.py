@@ -41,3 +41,38 @@ def test_default_environment_still_supported(tmp_path, monkeypatch):
             patch('service.ipc_bridge.app.create_app') as create, patch('uvicorn.run'):
         main([])
         assert create.call_args.args[0].bridge_id == 'default-file'
+
+
+def test_authority_termination_maps_distinct_exit_codes_for_main(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from service.ipc_bridge.app import (
+        BridgeHost,
+        EXIT_AUTHORITY_CONFLICT,
+        EXIT_AUTHORITY_LOST,
+    )
+    from service.ipc_bridge.config import Config
+
+    monkeypatch.chdir(tmp_path)
+    Path('.env.staging').write_text('QMT_BRIDGE_ID=staging\n')
+    callbacks = []
+    host = BridgeHost(Config(), on_authority_lost=lambda code, exit_code: callbacks.append((code, exit_code)))
+    host._handle_authority_lost('EXECUTOR_LOCK_LOST')
+    assert host.exit_code == EXIT_AUTHORITY_LOST
+    host._handle_authority_lost('EXECUTOR_ALREADY_RUNNING')
+    assert host.exit_code == EXIT_AUTHORITY_CONFLICT
+    host._handle_authority_lost('EXECUTOR_HOST_MISMATCH')
+    assert host.exit_code == EXIT_AUTHORITY_CONFLICT
+    assert callbacks == [
+        ('EXECUTOR_LOCK_LOST', 75),
+        ('EXECUTOR_ALREADY_RUNNING', 78),
+        ('EXECUTOR_HOST_MISMATCH', 78),
+    ]
+
+    for expected_code in (75, 78):
+        fake_app = SimpleNamespace(state=SimpleNamespace(bridge=SimpleNamespace(exit_code=expected_code)))
+        with patch.dict(os.environ, {}, clear=True), \
+                patch('service.ipc_bridge.app.create_app', return_value=fake_app), \
+                patch('uvicorn.run'), \
+                pytest.raises(SystemExit) as exc:
+            main(['--env-file', '.env.staging'])
+        assert exc.value.code == expected_code

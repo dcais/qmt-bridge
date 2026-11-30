@@ -135,7 +135,11 @@ class PostgresRepository(object):
         self.repo_lock_key = int.from_bytes(hashlib.sha256(json_text(lock_scope).encode("utf-8")).digest()[:8],
                                            byteorder="big", signed=True)
 
-    def repo_connect(self):
+    @staticmethod
+    def _is_query_timeout(exc):
+        return getattr(exc, "pgcode", None) == "57014" or type(exc).__name__ == "QueryCanceled"
+
+    def repo_connect(self, statement_timeout_ms=None):
         conn = None
         cur = None
         try:
@@ -154,9 +158,14 @@ class PostgresRepository(object):
                            user=self.config.get("pg_user", "postgres"),
                            password=self.config.get("pg_password", ""),
                            connect_timeout=connect_timeout)
+            effective_statement_timeout = (
+                self.config.get("pg_statement_timeout_ms", 2000)
+                if statement_timeout_ms is None
+                else statement_timeout_ms
+            )
             cur = conn.cursor()
             cur.execute("SELECT set_config('statement_timeout', %s, false), set_config('lock_timeout', %s, false)",
-                        (str(int(self.config.get("pg_statement_timeout_ms", 2000))),
+                        (str(int(effective_statement_timeout)),
                          str(int(self.config.get("pg_lock_timeout_ms", 1000)))))
             conn.commit()
             cur.close()
@@ -339,7 +348,9 @@ class PostgresRepository(object):
             if self.repo_executor is not None:
                 self.check_executor()
                 return {"epoch": self.repo_executor_epoch, "instance_id": self.repo_executor_instance}
-            conn = self.repo_connect()
+            conn = self.repo_connect(
+                statement_timeout_ms=int(self.config.get("pg_executor_statement_timeout_ms", 10000))
+            )
             try:
                 cur = conn.cursor()
                 cur.execute("SELECT pg_try_advisory_lock(%s)", (self.repo_lock_key,))
@@ -390,7 +401,23 @@ class PostgresRepository(object):
                 if not held:
                     raise RuntimeError("lock absent")
                 return True
-            except Exception:
+            except Exception as exc:
+                if (
+                    self._is_query_timeout(exc)
+                    and self.repo_executor is not None
+                    and not self._conn_closed(self.repo_executor)
+                ):
+                    try:
+                        self.repo_executor.rollback()
+                    except Exception:
+                        pass
+                    else:
+                        if not self._conn_closed(self.repo_executor):
+                            raise OrderError(
+                                503,
+                                "EXECUTOR_CHECK_TIMEOUT",
+                                "executor lock verification timed out; session still open",
+                            ) from None
                 self.repo_executor_lost = True
                 raise OrderError(503, "EXECUTOR_LOCK_LOST", "executor lock lost; automatic takeover disabled") from None
 

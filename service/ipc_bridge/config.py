@@ -62,6 +62,10 @@ class Config:
                   "pg_database": value("PG_DATABASE", None),
                   "pg_user": value("PG_USER", None),
                   "pg_password": value("PG_PASSWORD", None), "pg_schema": "qmt_order"}
+            if "QMT_BRIDGE_PG_EXECUTOR_STATEMENT_TIMEOUT_MS" in values:
+                pg["pg_executor_statement_timeout_ms"] = integer(
+                    "PG_EXECUTOR_STATEMENT_TIMEOUT_MS", 10000
+                )
         settings = {key: integer(key.upper(), default) for key, default in
                     cls().settings.items()}
         host = value("HOST", "127.0.0.1")

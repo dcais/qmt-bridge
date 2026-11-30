@@ -96,7 +96,8 @@ class LocalExecutorLock:
 
 class OrderRuntime:
     def __init__(self, apis, context, account_id, pg_config=None, logger=None,
-                 repository=None, local_lock=None, clock=None, settings=None, adapter=None):
+                 repository=None, local_lock=None, clock=None, settings=None, adapter=None,
+                 on_authority_lost=None):
         self.apis = apis
         self.account_id = account_id
         self.config = pg_config
@@ -131,7 +132,7 @@ class OrderRuntime:
         self.settings = dict(submit_batch_size=10, cancel_batch_size=10, reconcile_batch_size=100,
                              schedule_budget_ms=50, reconcile_interval_seconds=30)
         self.settings.update(settings or {})
-        self.background = OrderBackground(self)
+        self.background = OrderBackground(self, on_authority_lost=on_authority_lost)
 
     def initialize(self):
         """仅启动后台；连接、恢复和执行权检查不占用 QMT 回调。"""

@@ -24,13 +24,17 @@ ORDER_METHODS = set(ORDER_QUERIES) | {
     "submit_order", "cancel_order", "order", "orders", "order_events", "capabilities",
     "order_events_evidence_v1", "order_events_compact_v1", "order_event_source_v1", "recovery_evidence_v1", "order_fee_evidence_v1", "health"}
 MAX_BODY_BYTES = 1024 * 1024
+EXIT_AUTHORITY_LOST = 75
+EXIT_AUTHORITY_CONFLICT = 78
 
 
 class BridgeHost:
-    def __init__(self, config):
+    def __init__(self, config, on_authority_lost=None):
         self.config = config
         self.instance_id = uuid.uuid4().hex
         self.lifecycle = "STARTING"
+        self.exit_code = 0
+        self.on_authority_lost = on_authority_lost
         self.logger = AsyncOrderLogger(config.log_directory)
         self.feed_link = BridgeLink(config.pipe_name("feed"), "feed", config.bridge_id,
                                     config.account_id, logger=self.log)
@@ -38,12 +42,24 @@ class BridgeHost:
                                      config.account_id, logger=self.log)
         settings = dict(config.settings, request_timeout_seconds=config.request_timeout)
         self.order = OrderService(config.account_id, config.pg_config, settings,
-                                  self.order_link, logger=self.log)
+                                  self.order_link, logger=self.log,
+                                  on_authority_lost=self._handle_authority_lost)
         self.order_link.authorize = self.order.authorize_lease
         self.order_link.on_event = self.order.observe_remote
         self.order_link.on_gap = self.order.report_gap
         self.feed = None
         self.command_slots = threading.BoundedSemaphore(128)
+
+    def _handle_authority_lost(self, error_code):
+        self.exit_code = (
+            EXIT_AUTHORITY_CONFLICT
+            if error_code in ("EXECUTOR_ALREADY_RUNNING", "EXECUTOR_HOST_MISMATCH")
+            else EXIT_AUTHORITY_LOST
+        )
+        self.log("ERROR", "Order authority terminated; shutting down bridge",
+                 error_code=error_code, exit_code=self.exit_code)
+        if callable(self.on_authority_lost):
+            self.on_authority_lost(error_code, self.exit_code)
 
     def log(self, level, message, **fields):
         levels = {"DEBUG": 10, "INFO": 20, "WARNING": 30, "ERROR": 40, "CRITICAL": 50}
@@ -122,9 +138,9 @@ def error_response(status, code, message):
     return json_response(status, {"error": {"code": code, "message": message}})
 
 
-def create_app(config=None, host=None):
+def create_app(config=None, host=None, on_authority_lost=None):
     config = config or Config.from_env()
-    host = host or BridgeHost(config)
+    host = host or BridgeHost(config, on_authority_lost=on_authority_lost)
 
     @asynccontextmanager
     async def lifespan(app):

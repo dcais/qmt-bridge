@@ -2,6 +2,11 @@
 from .config import Config
 import argparse
 from pathlib import Path
+import signal
+
+
+def _request_shutdown(_error_code, _exit_code):
+    signal.raise_signal(signal.SIGINT)
 
 
 def main(argv=None):
@@ -15,8 +20,18 @@ def main(argv=None):
     import uvicorn
     from .app import create_app
     # Exactly one owner of the pipe instances and database executor.
-    uvicorn.run(create_app(config), host=config.host, port=config.port,
-                workers=1, log_level=config.log_level.lower())
+    app = create_app(config, on_authority_lost=_request_shutdown)
+    try:
+        uvicorn.run(app, host=config.host, port=config.port,
+                    workers=1, log_level=config.log_level.lower())
+    except KeyboardInterrupt:
+        exit_code = getattr(getattr(getattr(app, "state", None), "bridge", None), "exit_code", 0)
+        if type(exit_code) is int and exit_code != 0:
+            raise SystemExit(exit_code) from None
+        raise
+    exit_code = getattr(getattr(getattr(app, "state", None), "bridge", None), "exit_code", 0)
+    if type(exit_code) is int and exit_code != 0:
+        raise SystemExit(exit_code)
 
 
 if __name__ == "__main__":

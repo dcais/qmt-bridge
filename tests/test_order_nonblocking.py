@@ -295,6 +295,57 @@ class NonblockingRuntimeTests(unittest.TestCase):
         self.assertIsNone(runtime.background.grant)
         self.assertFalse(runtime.background.authorized())
 
+    def test_transient_check_timeout_recovers_without_reacquire_or_shutdown(self):
+        lost = []
+        runtime = self.runtime()
+        runtime.background.on_authority_lost = lost.append
+        recovered = threading.Event()
+        calls = []
+
+        def check():
+            calls.append(1)
+            if len(calls) in (2, 3):
+                raise OrderError(503, 'EXECUTOR_CHECK_TIMEOUT', 'temporary timeout')
+            if len(calls) >= 4:
+                recovered.set()
+            return True
+
+        runtime.repo.check_executor.side_effect = check
+        runtime.initialize()
+        self.wait(lambda: runtime.initialized)
+        self.assertTrue(recovered.wait(4))
+        self.assertIsNotNone(runtime.background.grant)
+        self.assertTrue(runtime.background.authorized())
+        self.assertIsNone(runtime.last_error)
+        self.assertIsNone(runtime.background.authority_error)
+        self.assertEqual(lost, [])
+        runtime.repo.acquire_executor.assert_called_once()
+
+    def test_exhausted_check_timeouts_triggers_on_authority_lost_once(self):
+        lost = []
+        runtime = self.runtime()
+        runtime.settings['authority_check_max_timeouts'] = 2
+        runtime.background.on_authority_lost = lost.append
+        runtime.repo.check_executor.side_effect = OrderError(
+            503, 'EXECUTOR_CHECK_TIMEOUT', 'persistent timeout'
+        )
+        runtime.initialize()
+        self.wait(lambda: runtime.background.authority_done.is_set())
+        self.assertEqual(runtime.background.authority_error, 'EXECUTOR_LOCK_LOST')
+        self.assertEqual(runtime.last_error, 'EXECUTOR_LOCK_LOST')
+        self.assertEqual(lost, ['EXECUTOR_LOCK_LOST'])
+
+    def test_normal_stop_does_not_fire_on_authority_lost(self):
+        lost = []
+        runtime = self.runtime()
+        runtime.background.on_authority_lost = lost.append
+        runtime.repo.check_executor.return_value = True
+        runtime.initialize()
+        self.wait(lambda: runtime.initialized and runtime.background.authorized())
+        runtime.stop()
+        self.assertTrue(runtime.stopped_event.wait(2))
+        self.assertEqual(lost, [])
+
     def test_more_than_64_cancel_claims_have_reserved_queue_slots(self):
         runtime = self.runtime()
         background = self.ready(runtime)

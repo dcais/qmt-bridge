@@ -92,6 +92,61 @@ class RepositoryConfigurationTests(unittest.TestCase):
         cursor.close.assert_called_once()
         conn.close.assert_called_once()
 
+    def test_acquire_executor_uses_wider_statement_timeout_default(self):
+        cur = Mock()
+        cur.fetchone.side_effect = [(True,), (None, 4)]
+        conn = Mock()
+        conn.cursor.return_value = cur
+        connect = Mock(return_value=conn)
+        repo = PostgresRepository({}, "account", connect_factory=connect)
+        result = repo.acquire_executor("inst-1", "host-1")
+        self.assertEqual(result["epoch"], 5)
+        timeout_call = cur.execute.call_args_list[0]
+        self.assertIn("statement_timeout", timeout_call.args[0])
+        self.assertEqual(timeout_call.args[1][0], "10000")
+
+    def test_check_executor_query_timeout_keeps_open_session_for_retry(self):
+        class FakeQueryCanceled(Exception):
+            pgcode = "57014"
+
+        cur = Mock()
+        cur.execute.side_effect = [FakeQueryCanceled("statement timeout"), None]
+        cur.fetchone.return_value = (True,)
+        conn = Mock()
+        conn.closed = 0
+        conn.cursor.return_value = cur
+
+        repo = PostgresRepository({}, "account")
+        repo.repo_executor = conn
+        repo.repo_executor_epoch = 7
+        repo.repo_executor_instance = "inst-1"
+
+        with self.assertRaises(OrderError) as caught:
+            repo.check_executor()
+        self.assertEqual(caught.exception.code, "EXECUTOR_CHECK_TIMEOUT")
+        self.assertFalse(repo.repo_executor_lost)
+        conn.rollback.assert_called_once()
+        self.assertTrue(repo.check_executor())
+
+    def test_check_executor_timeout_with_broken_rollback_marks_lock_lost(self):
+        class FakeQueryCanceled(Exception):
+            pgcode = "57014"
+
+        cur = Mock()
+        cur.execute.side_effect = FakeQueryCanceled("statement timeout")
+        conn = Mock()
+        conn.closed = 0
+        conn.cursor.return_value = cur
+        conn.rollback.side_effect = RuntimeError("socket gone")
+
+        repo = PostgresRepository({}, "account")
+        repo.repo_executor = conn
+
+        with self.assertRaises(OrderError) as caught:
+            repo.check_executor()
+        self.assertEqual(caught.exception.code, "EXECUTOR_LOCK_LOST")
+        self.assertTrue(repo.repo_executor_lost)
+
 
 @unittest.skipUnless(os.environ.get("ORDER_TEST_PGHOST"), "ORDER_TEST_PGHOST unset: real PostgreSQL integration skipped")
 class PostgresRepositoryTests(unittest.TestCase):

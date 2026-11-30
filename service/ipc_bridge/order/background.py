@@ -37,8 +37,9 @@ def _background_current_day_covered(document, day):
 
 
 class OrderBackground(object):
-    def __init__(self, runtime):
+    def __init__(self, runtime, on_authority_lost=None):
         self.r = runtime
+        self.on_authority_lost = on_authority_lost
         self.queues = {kind: queue.Queue(128) for kind in ('cancel', 'submit', 'prepare', 'query')}
         self.results = queue.Queue(128)
         self.capacity = threading.BoundedSemaphore(128)
@@ -111,23 +112,43 @@ class OrderBackground(object):
 
     def _authority(self):
         r = self.r
+        identity = None
+        consecutive_timeouts = 0
+        max_check_timeouts = max(1, int(r.settings.get('authority_check_max_timeouts', 15)))
         try:
             while not self.authority_stop.is_set():
                 if not self.schema_ready.wait(.05):
                     continue
                 try:
-                    if self.grant is None:
+                    if identity is None:
                         result = r.repo.acquire_executor(r.instance_id, r.host_id)
                         identity = (r.instance_id, result['epoch'])
                     # 发放期限从检查开始算；阻塞 SQL 不得延长旧授权。
                     began = r.clock()
                     r.repo.check_executor()
+                    consecutive_timeouts = 0
+                    if r.last_error == 'EXECUTOR_CHECK_TIMEOUT':
+                        r.last_error = None
+                        self._log('INFO', 'Order authority check recovered')
                     self.grant = identity + (began + .75,)
                 except Exception as exc:
                     self.grant = None
-                    r.last_error = getattr(exc, 'code', 'EXECUTOR_LOCK_LOST')
-                    self.authority_error = r.last_error
-                    self._log('ERROR', 'Order authority lost', error_code=r.last_error)
+                    code = getattr(exc, 'code', 'EXECUTOR_LOCK_LOST')
+                    if code == 'EXECUTOR_CHECK_TIMEOUT' and consecutive_timeouts < max_check_timeouts:
+                        consecutive_timeouts += 1
+                        r.last_error = 'EXECUTOR_CHECK_TIMEOUT'
+                        self._log(
+                            'WARNING',
+                            'Order authority check timed out; retrying on open session',
+                            attempt=consecutive_timeouts,
+                            max_attempts=max_check_timeouts,
+                        )
+                        self.authority_stop.wait(min(1.0, 0.25 * consecutive_timeouts))
+                        continue
+                    terminal_code = 'EXECUTOR_LOCK_LOST' if code == 'EXECUTOR_CHECK_TIMEOUT' else code
+                    r.last_error = terminal_code
+                    self.authority_error = terminal_code
+                    self._log('ERROR', 'Order authority lost', error_code=terminal_code)
                     break
                 self.authority_stop.wait(.15)
         finally:
@@ -139,6 +160,15 @@ class OrderBackground(object):
                 self.authority_error = r.last_error
             finally:
                 self.authority_done.set()
+            if (
+                self.authority_error is not None
+                and not self.authority_stop.is_set()
+                and callable(self.on_authority_lost)
+            ):
+                try:
+                    self.on_authority_lost(self.authority_error)
+                except Exception:
+                    pass
 
     def _enqueue(self, kind, **data):
         if not self.capacity.acquire(False):
