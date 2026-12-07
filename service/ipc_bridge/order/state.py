@@ -660,6 +660,9 @@ def recompute_order(doc, now=None, reconciled=False):
     algorithm = state_algorithm(doc)
     producer_stopped = tasks_stopped if algorithm else True
     local = doc['submission_status'] in ('CANCELLED_LOCAL', 'EXPIRED', 'REJECTED') and not doc['qmt_orders'] and not doc['fills']
+    if local and not tasks and not doc.get('unassociated_evidence'):
+        doc['reconciliation_complete'] = True
+        complete = True
     fill_gap = False
     for item in doc['items']:
         orders = [row for row in doc['qmt_orders'] if row.get('item_id') == item['item_id']]

@@ -62,6 +62,8 @@ class OrderBackground(object):
         self.qmt_ms = 0
         self.round = None
         self.next_round = 0
+        self.last_fast_reconcile_at = 0.0
+        self.fast_reconcile_requested = False
         self.last_reconcile_attempt_at = None
         self.last_reconcile_finished_at = None
         self.next_reconcile_at = None
@@ -77,6 +79,27 @@ class OrderBackground(object):
         self.idle.set()
         self.logged_versions = {}
         self.busy = False
+
+    def _schedule_fast_reconcile(self, doc):
+        r = self.r
+        if not isinstance(doc, dict) or doc.get('reconcile_pending') is not True:
+            return
+        if not (
+            doc.get('submission_status') == 'CONFIRMED'
+            or doc.get('execution_status') in ('FILLED', 'CANCELLED', 'PARTIALLY_CANCELLED', 'REJECTED')
+            or doc.get('sync_status') == 'INCOMPLETE'
+        ):
+            return
+        if self.round is not None:
+            self.fast_reconcile_requested = True
+            return
+        delay = max(0.0, float(r.settings.get('fast_reconcile_delay_seconds', 0.2)))
+        cooldown = max(0.0, float(r.settings.get('fast_reconcile_cooldown_seconds', 1.0)))
+        now = r.clock()
+        earliest = max(now + delay, self.last_fast_reconcile_at + cooldown)
+        if earliest < self.next_round:
+            self.next_round = earliest
+            self.next_reconcile_at = iso_datetime(utc_now() + dt.timedelta(seconds=max(0.0, earliest - now)))
 
     def _log(self, level, message, **fields):
         try:
@@ -323,6 +346,7 @@ class OrderBackground(object):
                         else:
                             self.db_ready = False
                             document = r.repo.ingest_observation(retained[1][0], retained[1][1], 'callback')
+                            self._schedule_fast_reconcile(document)
                             if document and self.logged_versions.get(document['order_id']) != document.get('version'):
                                 self.logged_versions[document['order_id']] = document.get('version')
                                 if len(self.logged_versions) > 1024:
@@ -529,8 +553,9 @@ class OrderBackground(object):
                     if attempt.get('attempt_id') == result['token']:
                         attempt['status'] = 'REJECTED'
             recompute_order(row)
-        r.repo.update_order(doc['order_id'], kind.upper() + '_CALL_' + status, update)
+        updated = r.repo.update_order(doc['order_id'], kind.upper() + '_CALL_' + status, update)
         self.pending.discard(result['pending_key'])
+        self._schedule_fast_reconcile(updated)
         self._log('INFO' if status == 'RETURNED' else 'WARNING', 'QMT execution stage persisted',
                   stage=kind, outcome=status, order_id=doc['order_id'], client_order_id=doc.get('client_order_id'),
                   attempt_id=result['token'], cancel_request_id=(result.get('action') or {}).get('cancel_request_id'),
@@ -633,8 +658,18 @@ class OrderBackground(object):
         r.history_coverage_complete = complete and current['history_complete']
         self.round = None
         self.last_reconcile_finished_at = stamp
-        self.next_round = r.clock() + interval
-        self.next_reconcile_at = iso_datetime(utc_now() + dt.timedelta(seconds=interval))
+        now = r.clock()
+        self.last_fast_reconcile_at = now
+        if self.fast_reconcile_requested:
+            self.fast_reconcile_requested = False
+            delay = max(0.0, float(r.settings.get('fast_reconcile_delay_seconds', 0.2)))
+            cooldown = max(0.0, float(r.settings.get('fast_reconcile_cooldown_seconds', 1.0)))
+            wait_s = min(interval, max(delay, cooldown))
+            self.next_round = now + wait_s
+            self.next_reconcile_at = iso_datetime(utc_now() + dt.timedelta(seconds=wait_s))
+        else:
+            self.next_round = now + interval
+            self.next_reconcile_at = iso_datetime(utc_now() + dt.timedelta(seconds=interval))
 
     def health(self):
         r = self.r

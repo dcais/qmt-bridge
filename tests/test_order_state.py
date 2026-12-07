@@ -602,6 +602,66 @@ class StateTests(unittest.TestCase):
         self.assertEqual(doc['sync_status'], 'INCOMPLETE')
         self.assertTrue(is_order_active(doc))
 
+    def test_local_unsent_terminal_sets_sync_complete_without_hiding_evidence_gaps(self):
+        from order_bridge.state import recompute_order as ob_recompute
+
+        for recompute in (recompute_order, ob_recompute):
+            for status in ('EXPIRED', 'CANCELLED_LOCAL'):
+                doc = document()
+                doc['submission_status'] = status
+                recompute(doc, '2026-09-25T10:00:00+00:00')
+                self.assertTrue(doc['reconciliation_complete'])
+                self.assertEqual(doc['sync_status'], 'COMPLETE')
+                self.assertFalse(reconcile_pending(doc))
+
+            gapped = document()
+            gapped['submission_status'] = 'EXPIRED'
+            gapped['unassociated_evidence'] = [{'raw': 'unlinked'}]
+            recompute(gapped, '2026-09-25T10:00:00+00:00')
+            self.assertEqual(gapped['sync_status'], 'INCOMPLETE')
+
+    def test_fast_reconcile_coalesces_at_200ms_and_enforces_1s_cooldown(self):
+        import queue
+        import threading
+        from types import SimpleNamespace
+        from order_bridge.background import OrderBackground as ObWorker
+        from service.ipc_bridge.order.background import OrderBackground as IpcWorker
+
+        for worker_cls in (IpcWorker, ObWorker):
+            now_box = [100.0]
+            r = SimpleNamespace(
+                clock=lambda box=now_box: box[0],
+                stop_event=threading.Event(),
+                observations=queue.Queue(),
+                admission_lock=threading.Lock(),
+                logger=lambda *a, **kw: None,
+                repo=None,
+                settings={'reconcile_interval_seconds': 30.0, 'reconcile_batch_size': 100},
+            )
+            w = worker_cls(r)
+            w.next_round = 130.0
+            w.last_fast_reconcile_at = 50.0
+            pending_doc = {'reconcile_pending': True, 'submission_status': 'CONFIRMED', 'execution_status': 'FILLED', 'sync_status': 'INCOMPLETE'}
+            w._schedule_fast_reconcile(pending_doc)
+            self.assertAlmostEqual(w.next_round, 100.2)
+
+            # A second burst fill 50ms later coalesces into the same 100.2 round.
+            now_box[0] = 100.05
+            w._schedule_fast_reconcile(pending_doc)
+            self.assertAlmostEqual(w.next_round, 100.2)
+
+            # Respect 1.0s minimum cooldown after a completed round.
+            w.last_fast_reconcile_at = 100.2
+            w.next_round = 130.2
+            now_box[0] = 100.25
+            w._schedule_fast_reconcile(pending_doc)
+            self.assertAlmostEqual(w.next_round, 101.2)
+
+            # Mid-round arrival defers fast follow-up until round finishes.
+            w.round = {'id': 'r1'}
+            w._schedule_fast_reconcile(pending_doc)
+            self.assertTrue(w.fast_reconcile_requested)
+
 
 if __name__ == '__main__':
     unittest.main()
