@@ -620,6 +620,30 @@ class StateTests(unittest.TestCase):
             recompute(gapped, '2026-09-25T10:00:00+00:00')
             self.assertEqual(gapped['sync_status'], 'INCOMPLETE')
 
+            # REJECTED from SUBMITTING / error callback or active SUBMIT attempt never auto-completes.
+            rejected_from_submit = document()
+            rejected_from_submit['submission_status'] = 'SUBMITTING'
+            rejected_from_submit['attempts'].append({'kind': 'SUBMIT', 'status': 'CALLING'})
+            apply_observation(rejected_from_submit, 'error', {'m_nErrorID': -1}, 'callback')
+            recompute(rejected_from_submit, '2026-09-25T10:00:00+00:00')
+            self.assertEqual(rejected_from_submit['submission_status'], 'REJECTED')
+            self.assertFalse(rejected_from_submit['reconciliation_complete'])
+            self.assertEqual(rejected_from_submit['sync_status'], 'INCOMPLETE')
+
+            # EXPIRED with reconcile_requested=True or failed reconciliation stays INCOMPLETE.
+            req_doc = document()
+            req_doc['submission_status'] = 'EXPIRED'
+            req_doc['reconcile_requested'] = True
+            recompute(req_doc, '2026-09-25T10:00:00+00:00')
+            self.assertFalse(bool(req_doc.get('reconciliation_complete')))
+            self.assertEqual(req_doc['sync_status'], 'INCOMPLETE')
+
+            failed_reconcile = document()
+            failed_reconcile['submission_status'] = 'EXPIRED'
+            mark_reconciled(failed_reconcile, complete=False, now='2026-09-25T10:00:00+00:00')
+            self.assertFalse(failed_reconcile['reconciliation_complete'])
+            self.assertEqual(failed_reconcile['sync_status'], 'INCOMPLETE')
+
     def test_fast_reconcile_coalesces_at_200ms_and_enforces_1s_cooldown(self):
         import queue
         import threading
@@ -628,7 +652,7 @@ class StateTests(unittest.TestCase):
         from service.ipc_bridge.order.background import OrderBackground as IpcWorker
 
         for worker_cls in (IpcWorker, ObWorker):
-            now_box = [100.0]
+            now_box = [0.1]
             r = SimpleNamespace(
                 clock=lambda box=now_box: box[0],
                 stop_event=threading.Event(),
@@ -639,9 +663,17 @@ class StateTests(unittest.TestCase):
                 settings={'reconcile_interval_seconds': 30.0, 'reconcile_batch_size': 100},
             )
             w = worker_cls(r)
+            w.next_round = 30.0
+            pending_doc = {'reconcile_pending': True, 'submission_status': 'CONFIRMED', 'execution_status': 'FILLED', 'sync_status': 'INCOMPLETE'}
+            # Startup with last_fast_reconcile_at=None does not delay to 1.0s.
+            w._schedule_fast_reconcile(pending_doc)
+            self.assertAlmostEqual(w.next_round, 0.3)
+            if hasattr(w, 'wake_event'):
+                self.assertTrue(w.wake_event.is_set())
+
+            now_box[0] = 100.0
             w.next_round = 130.0
             w.last_fast_reconcile_at = 50.0
-            pending_doc = {'reconcile_pending': True, 'submission_status': 'CONFIRMED', 'execution_status': 'FILLED', 'sync_status': 'INCOMPLETE'}
             w._schedule_fast_reconcile(pending_doc)
             self.assertAlmostEqual(w.next_round, 100.2)
 
@@ -657,10 +689,51 @@ class StateTests(unittest.TestCase):
             w._schedule_fast_reconcile(pending_doc)
             self.assertAlmostEqual(w.next_round, 101.2)
 
+            # Backwards clock jump does not lock out fast reconcile.
+            w.last_fast_reconcile_at = 500.0
+            w.next_round = 40.0
+            now_box[0] = 10.0
+            w._schedule_fast_reconcile(pending_doc)
+            self.assertAlmostEqual(w.next_round, 10.2)
+
             # Mid-round arrival defers fast follow-up until round finishes.
             w.round = {'id': 'r1'}
             w._schedule_fast_reconcile(pending_doc)
             self.assertTrue(w.fast_reconcile_requested)
+
+            # _merge path bumps fact_version and resets reconcile_due_at so fast round picks it up.
+            captured = {}
+
+            def fake_update_order(order_id, event_type, mutator):
+                row = document()
+                row.update(
+                    order_id=order_id,
+                    submission_status='CONFIRMED',
+                    fact_version=4,
+                    reconcile_due_at='2099-01-01T00:00:00+00:00',
+                    attempts=[{'attempt_id': 'tok-1', 'kind': 'CANCEL_ORDER', 'status': 'CALLING'}],
+                )
+                mutator(row)
+                captured['row'] = row
+                return row
+
+            w.round = None
+            w.next_round = 50.0
+            w.last_fast_reconcile_at = 0.0
+            r.repo = SimpleNamespace(update_order=fake_update_order)
+            w.pending.add(('cancel', 'ord-1'))
+            w._merge({
+                'kind': 'cancel',
+                'status': 'RETURNED',
+                'value': True,
+                'token': 'tok-1',
+                'pending_key': ('cancel', 'ord-1'),
+                'document': {'order_id': 'ord-1', 'client_order_id': 'client'},
+            })
+            self.assertEqual(captured['row']['fact_version'], 5)
+            self.assertEqual(captured['row']['reconcile_due_at'], '1970-01-01T00:00:00+00:00')
+            self.assertTrue(captured['row']['reconcile_priority'])
+            self.assertAlmostEqual(w.next_round, 10.2)
 
 
 if __name__ == '__main__':

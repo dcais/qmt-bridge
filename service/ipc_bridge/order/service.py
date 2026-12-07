@@ -100,8 +100,7 @@ class OrderService:
         runtime.recovery_complete = False
         runtime.history_coverage_complete = False
         runtime.background.fact_generation += 1
-        runtime.background.next_round = 0
-        runtime.background.wake(replay=True)
+        runtime.background.request_immediate_reconcile(replay=True)
 
     def observe_remote(self, kind, payload, boot_id=None, seq=None):
         """Return only after the existing repository transaction commits (ACK boundary)."""

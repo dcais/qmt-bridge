@@ -63,8 +63,10 @@ class OrderBackground(object):
         self.qmt_ms = 0
         self.round = None
         self.next_round = 0
-        self.last_fast_reconcile_at = 0.0
+        self.last_fast_reconcile_at = None
         self.fast_reconcile_requested = False
+        self.immediate_reconcile_requested = False
+        self._schedule_lock = threading.Lock()
         self.last_reconcile_attempt_at = None
         self.last_reconcile_finished_at = None
         self.next_reconcile_at = None
@@ -89,26 +91,45 @@ class OrderBackground(object):
             self.replay_needed.set()
         self.wake_event.set()
 
-    def _schedule_fast_reconcile(self, doc):
-        r = self.r
-        if not isinstance(doc, dict) or doc.get('reconcile_pending') is not True:
-            return
-        if not (
+    @staticmethod
+    def _needs_fast_reconcile(doc):
+        return isinstance(doc, dict) and doc.get('reconcile_pending') is True and (
             doc.get('submission_status') == 'CONFIRMED'
             or doc.get('execution_status') in ('FILLED', 'CANCELLED', 'PARTIALLY_CANCELLED', 'REJECTED')
             or doc.get('sync_status') == 'INCOMPLETE'
-        ):
-            return
-        if self.round is not None:
-            self.fast_reconcile_requested = True
+        )
+
+    def request_immediate_reconcile(self, replay=False):
+        with self._schedule_lock:
+            if self.round is not None:
+                self.immediate_reconcile_requested = True
+                self.fast_reconcile_requested = True
+            else:
+                self.next_round = 0
+                self.next_reconcile_at = None
+        self.wake(replay=replay)
+
+    def _schedule_fast_reconcile(self, doc):
+        r = self.r
+        if not self._needs_fast_reconcile(doc):
             return
         delay = max(0.0, float(r.settings.get('fast_reconcile_delay_seconds', 0.2)))
         cooldown = max(0.0, float(r.settings.get('fast_reconcile_cooldown_seconds', 1.0)))
-        now = r.clock()
-        earliest = max(now + delay, self.last_fast_reconcile_at + cooldown)
-        if earliest < self.next_round:
-            self.next_round = earliest
-            self.next_reconcile_at = iso_datetime(utc_now() + dt.timedelta(seconds=max(0.0, earliest - now)))
+        woke = False
+        with self._schedule_lock:
+            if self.round is not None:
+                self.fast_reconcile_requested = True
+                return
+            now = r.clock()
+            if self.last_fast_reconcile_at is None or now < self.last_fast_reconcile_at:
+                earliest = now + delay
+            else:
+                earliest = max(now + delay, self.last_fast_reconcile_at + cooldown)
+            if earliest < self.next_round:
+                self.next_round = earliest
+                self.next_reconcile_at = iso_datetime(utc_now() + dt.timedelta(seconds=max(0.0, earliest - now)))
+                woke = True
+        if woke:
             self.wake()
 
     def _log(self, level, message, **fields):
@@ -615,6 +636,10 @@ class OrderBackground(object):
                     if attempt.get('attempt_id') == result['token']:
                         attempt['status'] = 'REJECTED'
             recompute_order(row)
+            if self._needs_fast_reconcile(row):
+                row['fact_version'] = int(row.get('fact_version', 0)) + 1
+                row['reconcile_due_at'] = '1970-01-01T00:00:00+00:00'
+                row['reconcile_priority'] = True
         updated = r.repo.update_order(doc['order_id'], kind.upper() + '_CALL_' + status, update)
         self.pending.discard(result['pending_key'])
         self._schedule_fast_reconcile(updated)
@@ -729,20 +754,26 @@ class OrderBackground(object):
             r.last_reconciled_at = stamp
             self.last_reconcile_error = None
         r.history_coverage_complete = complete and current['history_complete']
-        self.round = None
-        self.last_reconcile_finished_at = stamp
-        now = r.clock()
-        self.last_fast_reconcile_at = now
-        if self.fast_reconcile_requested:
-            self.fast_reconcile_requested = False
-            delay = max(0.0, float(r.settings.get('fast_reconcile_delay_seconds', 0.2)))
-            cooldown = max(0.0, float(r.settings.get('fast_reconcile_cooldown_seconds', 1.0)))
-            wait_s = min(interval, max(delay, cooldown))
-            self.next_round = now + wait_s
-            self.next_reconcile_at = iso_datetime(utc_now() + dt.timedelta(seconds=wait_s))
-        else:
-            self.next_round = now + interval
-            self.next_reconcile_at = iso_datetime(utc_now() + dt.timedelta(seconds=interval))
+        with self._schedule_lock:
+            self.round = None
+            self.last_reconcile_finished_at = stamp
+            now = r.clock()
+            self.last_fast_reconcile_at = now
+            if self.immediate_reconcile_requested:
+                self.immediate_reconcile_requested = False
+                self.fast_reconcile_requested = False
+                self.next_round = 0
+                self.next_reconcile_at = None
+            elif self.fast_reconcile_requested:
+                self.fast_reconcile_requested = False
+                delay = max(0.0, float(r.settings.get('fast_reconcile_delay_seconds', 0.2)))
+                cooldown = max(0.0, float(r.settings.get('fast_reconcile_cooldown_seconds', 1.0)))
+                wait_s = min(interval, max(delay, cooldown))
+                self.next_round = now + wait_s
+                self.next_reconcile_at = iso_datetime(utc_now() + dt.timedelta(seconds=wait_s))
+            else:
+                self.next_round = now + interval
+                self.next_reconcile_at = iso_datetime(utc_now() + dt.timedelta(seconds=interval))
 
     def health(self):
         r = self.r

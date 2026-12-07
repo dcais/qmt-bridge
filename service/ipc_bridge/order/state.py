@@ -639,7 +639,7 @@ def restore_terminal_reconciliation(doc):
     return True
 
 
-def recompute_order(doc, now=None, reconciled=False):
+def recompute_order(doc, now=None, reconciled=False, allow_local_complete=True):
     before = copy_json(doc)
     resolve_missing_order_evidence(doc)
     if reconciled:
@@ -660,7 +660,20 @@ def recompute_order(doc, now=None, reconciled=False):
     algorithm = state_algorithm(doc)
     producer_stopped = tasks_stopped if algorithm else True
     local = doc['submission_status'] in ('CANCELLED_LOCAL', 'EXPIRED', 'REJECTED') and not doc['qmt_orders'] and not doc['fills']
-    if local and not tasks and not doc.get('unassociated_evidence'):
+    has_submit_attempt = any(
+        row.get('kind') == 'SUBMIT' and row.get('status') != 'ABORTED_NO_CALL'
+        for row in doc.get('attempts', ())
+    )
+    local_unsent = (
+        doc['submission_status'] in ('CANCELLED_LOCAL', 'EXPIRED')
+        and not doc['qmt_orders']
+        and not doc['fills']
+        and not tasks
+        and not has_submit_attempt
+        and not doc.get('unassociated_evidence')
+        and not doc.get('reconcile_requested')
+    )
+    if allow_local_complete and local_unsent:
         doc['reconciliation_complete'] = True
         complete = True
     fill_gap = False
@@ -862,7 +875,7 @@ def mark_reconciled(doc, complete=True, now=None):
     if complete:
         doc['last_reconciled_at'] = now if isinstance(now, str) else iso_datetime(now)
         doc['reconcile_requested'] = False
-    recompute_order(doc, now=now)
+    recompute_order(doc, now=now, allow_local_complete=bool(complete))
     if complete and doc['execution_status'] in state_TERMINAL and state_execution_finished(doc):
         doc['terminal_reconciliation_checkpoint'] = {
             'facts_fingerprint': state_reconciliation_facts(doc),
