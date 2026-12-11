@@ -93,9 +93,15 @@ class ConfigTests(unittest.TestCase):
                                'QMT_BRIDGE_ACCOUNT_ID': '000001'})
         self.assertEqual(cfg.port, 18999)
         self.assertEqual(cfg.account_id, '000001')
+        self.assertEqual(cfg.timeout_keep_alive, 10)
         self.assertEqual(cfg.pipe_name('order'), r'\\.\pipe\qmt-bridge.paper01.order')
+        cfg_custom = Config.from_env({'QMT_BRIDGE_TIMEOUT_KEEP_ALIVE': '20'})
+        self.assertEqual(cfg_custom.timeout_keep_alive, 20)
         for changes in ({'QMT_BRIDGE_PORT': '0'}, {'QMT_BRIDGE_ID': '../bad'},
-                        {'QMT_BRIDGE_PG_DATABASE': 'missing-other-keys'}):
+                        {'QMT_BRIDGE_PG_DATABASE': 'missing-other-keys'},
+                        {'QMT_BRIDGE_TIMEOUT_KEEP_ALIVE': '0'},
+                        {'QMT_BRIDGE_TIMEOUT_KEEP_ALIVE': '-5'},
+                        {'QMT_BRIDGE_TIMEOUT_KEEP_ALIVE': 'abc'}):
             with self.assertRaises(ValueError):
                 Config.from_env(changes)
 

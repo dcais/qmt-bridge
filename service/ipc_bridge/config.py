@@ -13,6 +13,7 @@ class Config:
     pg_config: dict | None = field(default=None, repr=False)
     request_timeout: int = 10
     download_timeout: int = 120
+    timeout_keep_alive: int = 10
     log_level: str = "INFO"
     log_directory: str = "var/log/ipc_bridge"
     settings: dict = field(default_factory=lambda: dict(
@@ -78,5 +79,6 @@ class Config:
                    bridge_id=bridge_id, account_id=account, pg_config=pg,
                    request_timeout=integer("REQUEST_TIMEOUT", 10),
                    download_timeout=integer("DOWNLOAD_TIMEOUT", 120),
+                   timeout_keep_alive=integer("TIMEOUT_KEEP_ALIVE", 10),
                    log_level=level, log_directory=value("LOG_DIRECTORY", "var/log/ipc_bridge"),
                    settings=settings)

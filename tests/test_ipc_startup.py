@@ -6,6 +6,7 @@ from unittest.mock import patch
 import pytest
 
 from service.ipc_bridge.__main__ import main
+from service.ipc_bridge.config import Config
 
 
 def test_selected_environment_is_exclusive_and_process_values_win(tmp_path, monkeypatch):
@@ -76,3 +77,50 @@ def test_authority_termination_maps_distinct_exit_codes_for_main(tmp_path, monke
                 pytest.raises(SystemExit) as exc:
             main(['--env-file', '.env.staging'])
         assert exc.value.code == expected_code
+
+
+def test_timeout_keep_alive_defaults_to_10_and_passes_to_uvicorn(tmp_path, monkeypatch):
+    assert Config().timeout_keep_alive == 10
+    assert Config.from_env({}).timeout_keep_alive == 10
+
+    monkeypatch.chdir(tmp_path)
+    Path('.env').write_text('QMT_BRIDGE_ID=default-file\n')
+    with patch.dict(os.environ, {}, clear=True), \
+            patch('service.ipc_bridge.app.create_app') as create, \
+            patch('uvicorn.run') as run:
+        main([])
+        assert create.call_args.args[0].timeout_keep_alive == 10
+        assert run.call_args.kwargs['timeout_keep_alive'] == 10
+
+
+def test_timeout_keep_alive_env_override_passes_to_uvicorn(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    Path('.env.staging').write_text(
+        'QMT_BRIDGE_ID=staging\nQMT_BRIDGE_TIMEOUT_KEEP_ALIVE=25\n')
+    with patch.dict(os.environ, {}, clear=True), \
+            patch('service.ipc_bridge.app.create_app') as create, \
+            patch('uvicorn.run') as run:
+        main(['--env-file', '.env.staging'])
+        assert create.call_args.args[0].timeout_keep_alive == 25
+        assert run.call_args.kwargs['timeout_keep_alive'] == 25
+
+        os.environ['QMT_BRIDGE_TIMEOUT_KEEP_ALIVE'] = '15'
+        main(['--env-file', '.env.staging'])
+        assert create.call_args.args[0].timeout_keep_alive == 15
+        assert run.call_args.kwargs['timeout_keep_alive'] == 15
+
+
+@pytest.mark.parametrize('raw', ['0', '-1', '-10', 'abc', '10.5', '', ' 10 ', '2147483648'])
+def test_timeout_keep_alive_invalid_values_raise_value_error(tmp_path, monkeypatch, raw):
+    with pytest.raises(ValueError, match='QMT_BRIDGE_TIMEOUT_KEEP_ALIVE'):
+        Config.from_env({'QMT_BRIDGE_TIMEOUT_KEEP_ALIVE': raw})
+
+    monkeypatch.chdir(tmp_path)
+    Path('.env').write_text('QMT_BRIDGE_ID=default-file\n')
+    with patch.dict(os.environ, {'QMT_BRIDGE_TIMEOUT_KEEP_ALIVE': raw}, clear=True), \
+            patch('service.ipc_bridge.app.create_app') as create, \
+            patch('uvicorn.run') as run, \
+            pytest.raises(ValueError, match='QMT_BRIDGE_TIMEOUT_KEEP_ALIVE'):
+        main([])
+    create.assert_not_called()
+    run.assert_not_called()

@@ -23,7 +23,8 @@ def main(argv=None):
     app = create_app(config, on_authority_lost=_request_shutdown)
     try:
         uvicorn.run(app, host=config.host, port=config.port,
-                    workers=1, log_level=config.log_level.lower())
+                    workers=1, log_level=config.log_level.lower(),
+                    timeout_keep_alive=config.timeout_keep_alive)
     except KeyboardInterrupt:
         exit_code = getattr(getattr(getattr(app, "state", None), "bridge", None), "exit_code", 0)
         if type(exit_code) is int and exit_code != 0:

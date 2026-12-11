@@ -42,6 +42,7 @@ QMT 原生方法在 QMT 内的 `IPC_FEED`、`IPC_ORDER` 策略执行；数据库
 | `QMT_BRIDGE_PG_HOST/PORT/DATABASE/USER/PASSWORD` | 外部 PostgreSQL 配置，固定 schema 为 `qmt_order` |
 | `QMT_BRIDGE_REQUEST_TIMEOUT` | 普通 IPC 请求等待秒数，默认 `10` |
 | `QMT_BRIDGE_DOWNLOAD_TIMEOUT` | 下载开始投递 IPC 后等待秒数，默认 `120` |
+| `QMT_BRIDGE_TIMEOUT_KEEP_ALIVE` | HTTP Keep-Alive 空闲保持秒数（传给 Uvicorn `timeout_keep_alive`），默认 `10`（正整数） |
 | `QMT_BRIDGE_LOG_DIRECTORY` | 日志目录；相对路径以启动工作目录为基准 |
 
 数据库名、用户、密码三项必须同时设置；全部为空时只启用查询模式。
