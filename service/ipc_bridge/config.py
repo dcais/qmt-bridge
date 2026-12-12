@@ -3,6 +3,8 @@ from dataclasses import dataclass, field
 import os
 import re
 
+from .auth import validate_token
+
 
 @dataclass(frozen=True)
 class Config:
@@ -10,6 +12,7 @@ class Config:
     port: int = 8888
     bridge_id: str = "default"
     account_id: str = "66027616"
+    token: str = field(default="", repr=False)
     pg_config: dict | None = field(default=None, repr=False)
     request_timeout: int = 10
     download_timeout: int = 120
@@ -75,8 +78,9 @@ class Config:
         level = value("LOG_LEVEL", "INFO").upper()
         if level not in ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"):
             raise ValueError("invalid QMT_BRIDGE_LOG_LEVEL")
+        token = validate_token(value("TOKEN", None))
         return cls(host=host, port=integer("PORT", 8888, 65535),
-                   bridge_id=bridge_id, account_id=account, pg_config=pg,
+                   bridge_id=bridge_id, account_id=account, token=token, pg_config=pg,
                    request_timeout=integer("REQUEST_TIMEOUT", 10),
                    download_timeout=integer("DOWNLOAD_TIMEOUT", 120),
                    timeout_keep_alive=integer("TIMEOUT_KEEP_ALIVE", 10),

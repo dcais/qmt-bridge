@@ -16,6 +16,10 @@ from service.ipc_bridge.transport.pipe.client import RemoteError
 from service.ipc_bridge.qmt_runtime.executor import QmtRuntime
 
 
+TEST_TOKEN = "test-ipc-api-token-0123456789abcdef0123456789"
+AUTH_HEADERS = {"Authorization": f"Bearer {TEST_TOKEN}"}
+
+
 class FakeHost:
     def __init__(self):
         self.calls = []
@@ -42,7 +46,8 @@ class FakeHost:
 class HttpTests(unittest.TestCase):
     def setUp(self):
         self.host = FakeHost()
-        self.client = TestClient(create_app(Config(), self.host))
+        self.client = TestClient(create_app(Config(token=TEST_TOKEN), self.host),
+                                 headers=AUTH_HEADERS)
         self.client.__enter__()
         self.addCleanup(self.client.__exit__, None, None, None)
 
@@ -90,12 +95,14 @@ class HttpTests(unittest.TestCase):
 class ConfigTests(unittest.TestCase):
     def test_defaults_env_and_validation(self):
         cfg = Config.from_env({'QMT_BRIDGE_PORT': '18999', 'QMT_BRIDGE_ID': 'paper01',
-                               'QMT_BRIDGE_ACCOUNT_ID': '000001'})
+                               'QMT_BRIDGE_ACCOUNT_ID': '000001',
+                               'QMT_BRIDGE_TOKEN': TEST_TOKEN})
         self.assertEqual(cfg.port, 18999)
         self.assertEqual(cfg.account_id, '000001')
         self.assertEqual(cfg.timeout_keep_alive, 10)
         self.assertEqual(cfg.pipe_name('order'), r'\\.\pipe\qmt-bridge.paper01.order')
-        cfg_custom = Config.from_env({'QMT_BRIDGE_TIMEOUT_KEEP_ALIVE': '20'})
+        cfg_custom = Config.from_env({'QMT_BRIDGE_TIMEOUT_KEEP_ALIVE': '20',
+                                      'QMT_BRIDGE_TOKEN': TEST_TOKEN})
         self.assertEqual(cfg_custom.timeout_keep_alive, 20)
         for changes in ({'QMT_BRIDGE_PORT': '0'}, {'QMT_BRIDGE_ID': '../bad'},
                         {'QMT_BRIDGE_PG_DATABASE': 'missing-other-keys'},
@@ -103,7 +110,7 @@ class ConfigTests(unittest.TestCase):
                         {'QMT_BRIDGE_TIMEOUT_KEEP_ALIVE': '-5'},
                         {'QMT_BRIDGE_TIMEOUT_KEEP_ALIVE': 'abc'}):
             with self.assertRaises(ValueError):
-                Config.from_env(changes)
+                Config.from_env({'QMT_BRIDGE_TOKEN': TEST_TOKEN, **changes})
 
 
 @unittest.skipUnless(os.name == 'nt', 'Windows pipe integration')
@@ -111,7 +118,7 @@ class EndToEndReadOnlyTests(unittest.TestCase):
     def test_http_queries_health_and_shutdown_over_actual_pipes(self):
         with tempfile.TemporaryDirectory() as directory:
             cfg = Config(bridge_id='test_' + uuid.uuid4().hex, account_id='account',
-                         log_directory=directory)
+                         token=TEST_TOKEN, log_directory=directory)
             host = BridgeHost(cfg)
             stop = threading.Event()
             peers = []
@@ -138,7 +145,7 @@ class EndToEndReadOnlyTests(unittest.TestCase):
                 return ['sector']
 
             try:
-                with TestClient(create_app(cfg, host)) as client:
+                with TestClient(create_app(cfg, host), headers=AUTH_HEADERS) as client:
                     for role, execute in [('feed', feed), ('order', order)]:
                         peer = QmtRuntime(role, cfg.bridge_id, cfg.account_id,
                                           cfg.pipe_name(role), execute)

@@ -504,7 +504,9 @@ class LogHttpContractsAndTasksTests(unittest.TestCase):
         host = Mock()
         host.log.side_effect = lambda level, message, **fields: logs.append((level, message, fields))
         host.handle.return_value = (200, {"ready": True})
-        with TestClient(create_app(Config(), host)) as client:
+        token = "test-governance-token-0123456789abcdef0123"
+        with TestClient(create_app(Config(token=token), host),
+                        headers={"Authorization": f"Bearer {token}"}) as client:
             self.assertEqual(client.get("/health").status_code, 200)
             self.assertEqual(client.get("/account").status_code, 200)
         health_logs = [entry for entry in logs if entry[2].get("method") == "health"]

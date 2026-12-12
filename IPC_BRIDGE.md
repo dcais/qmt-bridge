@@ -1,11 +1,11 @@
 # IPC Bridge 接口与部署说明
 
-更新日期：2026-10-10。
+更新日期：2026-12-12。
 
 `ipc_bridge` 是外部 Python FastAPI 服务，统一接收 Feed 和 Order HTTP 请求。
 QMT 原生方法在 QMT 内的 `IPC_FEED`、`IPC_ORDER` 策略执行；数据库、订单状态、
 幂等、恢复、对账及文件日志由外部服务负责。当前使用 Windows 命名管道。
-原 `HTTP_FEED`、`HTTP_ORDER` 策略继续保留，是独立部署方式。
+原 `HTTP_FEED`、`HTTP_ORDER` 策略继续保留，是独立部署方式，仍为无认证策略；下文 Bearer Token 认证仅作用于统一 `ipc_bridge` HTTP 服务。
 
 ## 1. 启动与环境
 
@@ -39,6 +39,7 @@ QMT 原生方法在 QMT 内的 `IPC_FEED`、`IPC_ORDER` 策略执行；数据库
 | `QMT_BRIDGE_PORT` | HTTP 端口，默认 `8888`；下方示例使用 staging 的 `7777` |
 | `QMT_BRIDGE_ID` | 桥名，用于确定管道名称，默认 `default` |
 | `QMT_BRIDGE_ACCOUNT_ID` | 策略绑定账户，建议字符串形式保留前导零 |
+| `QMT_BRIDGE_TOKEN` | **必填**；HTTP Bearer 认证令牌，至少 32 个可打印 ASCII 字符且不含空白字符 |
 | `QMT_BRIDGE_PG_HOST/PORT/DATABASE/USER/PASSWORD` | 外部 PostgreSQL 配置，固定 schema 为 `qmt_order` |
 | `QMT_BRIDGE_REQUEST_TIMEOUT` | 普通 IPC 请求等待秒数，默认 `10` |
 | `QMT_BRIDGE_DOWNLOAD_TIMEOUT` | 下载开始投递 IPC 后等待秒数，默认 `120` |
@@ -47,8 +48,22 @@ QMT 原生方法在 QMT 内的 `IPC_FEED`、`IPC_ORDER` 策略执行；数据库
 
 数据库名、用户、密码三项必须同时设置；全部为空时只启用查询模式。
 开启持久交易前须准备兼容的数据库结构，见 [IPC_ORDER.md](IPC_ORDER.md)。
-不同环境使用各自端口、桥名、账户及数据库。单个 bridge 只启动一个 worker。
-当前 HTTP 无认证，开放局域网监听时应限制到可信客户端。
+不同环境使用各自端口、桥名、账户、独立令牌及数据库。单个 bridge 只启动一个 worker。
+
+生成 256-bit 静态令牌命令：
+
+```powershell
+python -c "import secrets; print(secrets.token_urlsafe(32))"
+```
+
+所有 HTTP 接口均强制要求 `Authorization: Bearer <token>` 请求头（包括 `/health`、未知路径及不支持的 HTTP 动词）；不支持通过 URL 参数、Cookie 或请求体传令牌，禁止重复 `Authorization` 头。建议不同环境（如 staging 与 prd）使用不同令牌，并仅在可信网络与可控权限下保存 `.env` 文件。
+
+人工轮换令牌步骤：
+
+1. 使用上述命令生成新令牌。
+2. 更新对应环境文件（`.env.staging` / `.env.prd` / `.env`）中的 `QMT_BRIDGE_TOKEN`。
+3. 在客户端同步更新新令牌（或切换窗口内配合短暂维护）。
+4. 重启对应 `ipc_bridge` 进程使新令牌生效（重启后旧令牌立即返回 `401`）。
 
 启动顺序：外部 bridge → QMT 的 IPC_FEED 与 IPC_ORDER → 检查 `/health` → 客户端。
 两个 QMT 策略的 `bridge_id`、`account_id` 必须与选定环境一致，可在 QMT 参数设置中填写。
@@ -58,7 +73,13 @@ QMT 原生方法在 QMT 内的 `IPC_FEED`、`IPC_ORDER` 策略执行；数据库
 
 统一地址 `http://主机:端口/{method}`，没有 `/feed`、`/order` 前缀。
 `/order` 本身是查询单个订单的方法，不是路由前缀。
-成功时直接返回 JSON，无额外 `data` 包装；错误格式为：
+成功时直接返回 JSON，无额外 `data` 包装；所有请求须携带 `Authorization: Bearer <token>` 请求头，认证失败时统一返回 `401` 及响应头 `WWW-Authenticate: Bearer`，错误格式为：
+
+```json
+{"error":{"code":"UNAUTHORIZED","message":"Invalid or missing authentication token"}}
+```
+
+其它业务或参数错误格式同样使用 `{"error":{"code":"...","message":"..."}}`：
 
 ```json
 {"error":{"code":"INVALID_PARAMS","message":"错误说明"}}
@@ -73,6 +94,7 @@ GET 重复参数可表示数组。POST Feed 以 JSON 为准，不合并 query；
 | 200 | 查询成功，或交易命令同幂等键、同内容重放 |
 | 202 | 下载进入内存队列，或交易命令已持久化受理；不代表原生操作成功 |
 | 400 / 404 / 405 / 413 | 参数无效 / 方法不存在 / HTTP 动词不支持 / 请求体过大 |
+| 401 | 认证令牌缺失、格式无效或校验失败（附带 `WWW-Authenticate: Bearer`） |
 | 409 | 幂等键相同但内容冲突等业务冲突 |
 | 422 | 业务校验失败等不可执行请求 |
 | 429 | 有界队列或并发受理容量已满 |
@@ -112,20 +134,23 @@ PowerShell 使用 `curl.exe`，避免旧版本 PowerShell 的 `curl` 别名。
 同机使用 `127.0.0.1`；远程调用替换为 bridge 所在主机的可达 IP。
 
 ```powershell
+# 先在当前会话设置令牌（不要将真实令牌写入脚本或日志）
+$env:QMT_BRIDGE_TOKEN = "<your-qmt-bridge-token>"
+
 # 健康、账户、持仓（只读）
-curl.exe "http://127.0.0.1:7777/health"
-curl.exe "http://127.0.0.1:7777/account"
-curl.exe "http://127.0.0.1:7777/positions"
+curl.exe -H "Authorization: Bearer $env:QMT_BRIDGE_TOKEN" "http://127.0.0.1:7777/health"
+curl.exe -H "Authorization: Bearer $env:QMT_BRIDGE_TOKEN" "http://127.0.0.1:7777/account"
+curl.exe -H "Authorization: Bearer $env:QMT_BRIDGE_TOKEN" "http://127.0.0.1:7777/positions"
 
 # 中兴通讯最近 100 根日线，不复权
-curl.exe -G "http://127.0.0.1:7777/get_market_data_ex" --data-urlencode "stock_code=000063.SZ" --data-urlencode "period=1d" --data-urlencode "count=100" --data-urlencode "dividend_type=none" --data-urlencode "subscribe=false"
+curl.exe -G -H "Authorization: Bearer $env:QMT_BRIDGE_TOKEN" "http://127.0.0.1:7777/get_market_data_ex" --data-urlencode "stock_code=000063.SZ" --data-urlencode "period=1d" --data-urlencode "count=100" --data-urlencode "dividend_type=none" --data-urlencode "subscribe=false"
 
 # 下载指定区间日线
 $body = '{"stockcode":"000063.SZ","period":"1d","startTime":"20260101","endTime":"20261009"}'
-$body | curl.exe -X POST "http://127.0.0.1:7777/download_history_data" -H "Content-Type: application/json" --data-binary "@-"
+$body | curl.exe -X POST "http://127.0.0.1:7777/download_history_data" -H "Authorization: Bearer $env:QMT_BRIDGE_TOKEN" -H "Content-Type: application/json" --data-binary "@-"
 
 # 替换返回的 task_id 后查询状态
-curl.exe -G "http://127.0.0.1:7777/get_download_status" --data-urlencode "task_id=返回的task_id"
+curl.exe -G -H "Authorization: Bearer $env:QMT_BRIDGE_TOKEN" "http://127.0.0.1:7777/get_download_status" --data-urlencode "task_id=返回的task_id"
 ```
 
 日线 `period=1d`；`dividend_type=front` 表示前复权，`none` 表示不复权。
@@ -174,6 +199,7 @@ QMT 两个策略只输出 console，不写应用文件、不连接数据库、�
 ```text
 service/ipc_bridge/            # 外部服务及独立的 QMT 策略源码
 ├── app.py                    # HTTP 路由
+├── auth.py                   # Bearer Token 认证中间件与令牌校验
 ├── config.py                 # 外部配置
 ├── feed/                     # 行情请求、任务管理
 ├── order/                    # 订单业务、持久化、对账与外部日志

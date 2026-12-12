@@ -128,7 +128,9 @@ class CompactHttpRoutes(unittest.TestCase):
         host.lifecycle = 'RUNNING'
         host.order = OrderRuntime({}, None, repo.account_id, repository=repo)
         host.handle.side_effect = lambda method, params, verb: BridgeHost.handle(host, method, params, verb)
-        with TestClient(create_app(Config(), host)) as http:
+        token = 'test-compact-events-token-0123456789abcdef'
+        with TestClient(create_app(Config(token=token), host),
+                        headers={'Authorization': f'Bearer {token}'}) as http:
             compact = http.get('/order_events_compact_v1', params={'after': 1}).json()
             ref = compact['events'][0]['base_ref']
             source = http.get('/order_event_source_v1', params=ref)

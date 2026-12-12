@@ -11,6 +11,7 @@ from fastapi.responses import Response
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
 
+from .auth import BearerAuthMiddleware, validate_token
 from .config import Config
 from .feed.requests import FEED_METHODS
 from .feed.service import FeedService
@@ -140,6 +141,7 @@ def error_response(status, code, message):
 
 def create_app(config=None, host=None, on_authority_lost=None):
     config = config or Config.from_env()
+    validate_token(config.token)
     host = host or BridgeHost(config, on_authority_lost=on_authority_lost)
 
     @asynccontextmanager
@@ -226,4 +228,5 @@ def create_app(config=None, host=None, on_authority_lost=None):
     verbs = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "CONNECT"]
     app.add_api_route("/", dispatch, methods=verbs)
     app.add_api_route("/{path:path}", dispatch, methods=verbs)
+    app.add_middleware(BearerAuthMiddleware, token=config.token, host=host)
     return app
