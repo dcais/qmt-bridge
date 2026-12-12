@@ -44,6 +44,14 @@ QMT 原生方法在 QMT 内的 `IPC_FEED`、`IPC_ORDER` 策略执行；数据库
 | `QMT_BRIDGE_REQUEST_TIMEOUT` | 普通 IPC 请求等待秒数，默认 `10` |
 | `QMT_BRIDGE_DOWNLOAD_TIMEOUT` | 下载开始投递 IPC 后等待秒数，默认 `120` |
 | `QMT_BRIDGE_TIMEOUT_KEEP_ALIVE` | HTTP Keep-Alive 空闲保持秒数（传给 Uvicorn `timeout_keep_alive`），默认 `10`（正整数） |
+| `QMT_BRIDGE_FEED_WORKERS` | 行情泳道（`feed`）工作线程数，默认 `32`（`1..128`） |
+| `QMT_BRIDGE_FEED_MAX_IN_FLIGHT` | 行情泳道最大在途请求数，默认 `64`（`feed_workers..128`） |
+| `QMT_BRIDGE_ORDER_COMMAND_WORKERS` | 交易命令泳道（`order_command`）工作线程数，默认 `16`（`1..128`） |
+| `QMT_BRIDGE_ORDER_COMMAND_MAX_IN_FLIGHT` | 交易命令泳道最大在途请求数，默认 `128`（`order_command_workers..512`） |
+| `QMT_BRIDGE_ORDER_IPC_READ_WORKERS` | 订单 IPC 只读查询泳道（`order_ipc_read`）工作线程数，默认 `8`（`1..64`） |
+| `QMT_BRIDGE_ORDER_IPC_READ_MAX_IN_FLIGHT` | 订单 IPC 只读查询最大在途请求数与 Order IPC 低优在途上限，默认 `8`（`order_ipc_read_workers..64`，硬上限 `64`） |
+| `QMT_BRIDGE_ORDER_DB_READ_WORKERS` | 订单 DB 只读查询泳道（`order_db_read`）工作线程数，默认 `8`（`1..64`） |
+| `QMT_BRIDGE_ORDER_DB_READ_MAX_IN_FLIGHT` | 订单 DB 只读查询最大在途请求数，默认 `16`（`order_db_read_workers..128`） |
 | `QMT_BRIDGE_LOG_DIRECTORY` | 日志目录；相对路径以启动工作目录为基准 |
 
 数据库名、用户、密码三项必须同时设置；全部为空时只启用查询模式。
@@ -97,7 +105,7 @@ GET 重复参数可表示数组。POST Feed 以 JSON 为准，不合并 query；
 | 401 | 认证令牌缺失、格式无效或校验失败（附带 `WWW-Authenticate: Bearer`） |
 | 409 | 幂等键相同但内容冲突等业务冲突 |
 | 422 | 业务校验失败等不可执行请求 |
-| 429 | 有界队列或并发受理容量已满 |
+| 429 | 有界队列或并发受理容量已满：`COMMAND_CAPACITY_EXCEEDED`（交易命令泳道满）、`QUERY_CAPACITY_EXCEEDED`（订单 DB/IPC 只读查询泳道或 Order IPC 低优配额/低优发送队列满）、`QUEUE_FULL`（行情泳道满、下载队列满或 IPC 总容量满） |
 | 501 | 当前不支持的能力，例如历史交易查询 |
 | 503 / 504 | 执行端或数据库不可用等 / 等待 QMT 结果超时 |
 
@@ -166,7 +174,8 @@ curl.exe -G -H "Authorization: Bearer $env:QMT_BRIDGE_TOKEN" "http://127.0.0.1:7
 - `bridge.id` 是否为目标环境，`bridge.lifecycle` 是否为 `RUNNING`。
 - `feed.ready`、`order.ready` 是否为 true。
 - 交易需要 `database_available`、`executor_owned`、`recovery_complete`、`accepting_orders` 等状态满足要求。
-- `feed/order.pending_requests` 为正在等待结果的 IPC 请求数。
+- `feed/order.pending_requests` 为正在等待结果的 IPC 请求数；`order.pending_low_requests` 与 `order.low_priority_max_pending` 为 Order 通道当前低优只读查询在途数与配额上限。
+- `executors` 展示 `order_command`、`order_ipc_read`、`order_db_read`、`feed` 四个有界泳道的 `max_workers`、`capacity`、`active`、`queued`、`rejected` 实时指标。
 - `logging.dropped`、`logging.write_errors` 为外部日志丢弃与写入失败计数。
 
 HTTP 202 的交易受理是数据库事务提交，不是 QMT 已接单或已成交。
@@ -174,12 +183,22 @@ HTTP 202 的交易受理是数据库事务提交，不是 QMT 已接单或已成
 原生调用后断线或超时可能已经产生操作，不确定状态依靠订单、任务和成交事实对账，
 不会自动重新下单。当前对账只覆盖当日，不保证补齐跨日历史。
 
-## 6. 排队、超时与日志
+## 6. 排队、隔离、超时与日志
 
-Feed、Order 各有独立管道和发送队列，每个通道最多 128 个等待结果的请求，
-发送队列容量 256（也包括控制消息）。容量满时拒绝，不能视为无限队列。
-同一通道按实际入队顺序发送，以 request_id 匹配结果；批处理及业务调度意味着
-完成顺序不保证与 HTTP 到达顺序一致。交易命令先持久化，之后由订单调度器投递 IPC。
+HTTP 入口按业务性质划分为四个独立有界线程池泳道加事件循环直通层，避免慢行情或密集只读查询拖垮交易命令与健康检查：
+
+- **`control`（事件循环直通）**：`health`、`get_download_status`、`history_capabilities`（本地直接返回静态能力字典，不发 IPC）以及未知方法/非法动词快速错误，不占用业务线程池。
+- **`order_command`**（默认 16 线程 / 容量 128）：`POST /submit_order`、`POST /cancel_order`，超限返回 `429 COMMAND_CAPACITY_EXCEEDED`。
+- **`order_db_read`**（默认 8 线程 / 容量 16）：`order`、`orders`、`order_events`、`order_events_evidence_v1`、`order_events_compact_v1`、`order_event_source_v1`、`recovery_evidence_v1`、`order_fee_evidence_v1`，超限返回 `429 QUERY_CAPACITY_EXCEEDED`。
+- **`order_ipc_read`**（默认 8 线程 / 容量 8）：`account`、`positions`、`account_evidence_v1`、`positions_evidence_v1`、`get_smart_algo_param`、`capabilities`（同 `session_id` 会话级缓存，减少重复 IPC）、`get_history_trade_detail_data`，超限返回 `429 QUERY_CAPACITY_EXCEEDED`。
+- **`feed`**（默认 32 线程 / 容量 64）：其余全部 `FEED_METHODS`（含 `download_history_data` 及 15 个行情/数据查询接口），超限返回 `429 QUEUE_FULL`。
+
+泳道在客户端断开（`asyncio.CancelledError`）时不会提前释放仍在工作线程内阻塞的配额，直到工作线程执行结束才归还，防止并发超发。
+
+Feed、Order 各有独立管道和发送队列，每个通道最多 128 个等待结果的请求。Order 通道进一步对高/低优先级进行防挤占隔离：
+交易执行（`order.submit`、`order.cancel_action`、`order.prepare_step`）、内部对账（`order.query`）与回调 `ack` 均走高优发送队列（容量 256）且不受只读配额限制；
+外部只读 IPC 查询（`account`、`positions`、`*_evidence_v1`、`get_smart_algo_param`、`capabilities`、`get_history_trade_detail_data`）标记为低优，走独立低优发送队列（容量 64）并受 `order_ipc_read_max_in_flight`（默认 8，硬上限 64）限制，确保至少为高优交易与对账保留 64+ 在途槽位。发送泵每轮最多发送 32 帧，优先发送高优与 `ack`，每连续发送 16 帧高优后允许插发 1 帧低优以防饥饿。容量满时拒绝，不能视为无限队列。
+同一通道以 request_id 匹配结果；批处理及业务调度意味着完成顺序不保证与 HTTP 到达顺序一致。交易命令先持久化，之后由订单调度器投递 IPC。
 
 QMT 原生调用在各策略的定时回调中串行执行。`schedule_interval_ms` 默认 10，
 `schedule_budget_ms` 默认 50；预算用于控制下一项是否开始，不会打断已开始的原生调用。
@@ -198,9 +217,10 @@ QMT 两个策略只输出 console，不写应用文件、不连接数据库、�
 
 ```text
 service/ipc_bridge/            # 外部服务及独立的 QMT 策略源码
-├── app.py                    # HTTP 路由
+├── app.py                    # HTTP 路由与有界泳道分发
 ├── auth.py                   # Bearer Token 认证中间件与令牌校验
 ├── config.py                 # 外部配置
+├── executors.py              # 四泳道有界线程池执行器（BoundedLane / BridgeExecutors）
 ├── feed/                     # 行情请求、任务管理
 ├── order/                    # 订单业务、持久化、对账与外部日志
 ├── transport/

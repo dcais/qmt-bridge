@@ -15,12 +15,20 @@ class RemoteError(Exception):
 
 class BridgeLink:
     def __init__(self, name, role, bridge_id, account_id, *, endpoint_factory=PipeEndpoint,
-                 logger=None, heartbeat_timeout=2.0):
+                 logger=None, heartbeat_timeout=2.0,
+                 max_pending=128, low_priority_max_pending=None):
+        if type(max_pending) is not int or max_pending < 1:
+            raise ValueError("max_pending must be a positive integer")
+        if low_priority_max_pending is not None:
+            if type(low_priority_max_pending) is not int or not (1 <= low_priority_max_pending < max_pending):
+                raise ValueError("low_priority_max_pending must satisfy 1 <= low_priority_max_pending < max_pending")
         self.name, self.role = name, role
         self.bridge_id, self.account_id = bridge_id, account_id
         self.endpoint_factory = endpoint_factory
         self.logger = logger or (lambda *args, **kwargs: None)
         self.heartbeat_timeout = heartbeat_timeout
+        self.max_pending = max_pending
+        self.low_priority_max_pending = low_priority_max_pending
         self.instance_id = uuid.uuid4().hex
         self.session_id = self.boot_id = None
         self.capabilities = {}
@@ -38,7 +46,11 @@ class BridgeLink:
         self.on_late_result = None
         self._lock = threading.RLock()
         self._pending = {}
-        self._outgoing = queue.Queue(256)
+        self._pending_low = 0
+        self._outgoing_high = queue.Queue(256)
+        self._outgoing_low = queue.Queue(64)
+        self._outgoing = self._outgoing_high
+        self._high_send_streak = 0
         self._events = queue.Queue(4096)
         self._event_seen = set()
         self._acked = {}
@@ -63,6 +75,8 @@ class BridgeLink:
                         heartbeat_age_seconds=(round(time.monotonic() - self.last_heartbeat, 3)
                                                if self.last_heartbeat else None),
                         pending_requests=len(self._pending), pending_events=self._events.qsize(),
+                        pending_low_requests=self._pending_low,
+                        low_priority_max_pending=self.low_priority_max_pending,
                         error_code=self.last_error, seen_count=self.peer_seen_count,
                         logging={"sink": "console", "file_logging": False})
 
@@ -89,7 +103,9 @@ class BridgeLink:
         if self._event_thread is not None:
             self._event_thread.join(3)
 
-    def call(self, method, params, timeout=10, metadata=None):
+    def call(self, method, params, timeout=10, metadata=None, priority="high"):
+        if priority not in ("high", "low"):
+            raise ValueError("priority must be 'high' or 'low'")
         if not self.ready:
             raise RemoteError(503, "EXECUTOR_NOT_READY", self.role + " IPC is not ready")
         if self._gap_pending and method in ("order.submit", "order.cancel_action", "order.prepare_step"):
@@ -100,18 +116,27 @@ class BridgeLink:
         metadata = dict(metadata or {})
         request_id = metadata.pop("request_id", None) or uuid.uuid4().hex
         pending = {"done": threading.Event(), "deadline": time.monotonic() + timeout,
-                   "result": None, "error": None}
+                   "result": None, "error": None, "priority": priority}
         with self._lock:
-            if len(self._pending) >= 128 or request_id in self._pending:
+            if priority == "low" and self.low_priority_max_pending is not None:
+                if self._pending_low >= self.low_priority_max_pending:
+                    raise RemoteError(429, "QUERY_CAPACITY_EXCEEDED", "read-only IPC query capacity reached")
+            if len(self._pending) >= self.max_pending or request_id in self._pending:
                 raise RemoteError(429, "QUEUE_FULL", "IPC request capacity reached")
             session = self.session_id
             frame = dict(metadata, type="request", session_id=session, request_id=request_id,
                          method=method, params=params, expires_at=time.time() + timeout)
             self._pending[request_id] = pending
+            if priority == "low":
+                self._pending_low += 1
+            outgoing = self._outgoing_low if priority == "low" else self._outgoing_high
             try:
-                self._outgoing.put_nowait((session, frame))
+                outgoing.put_nowait((session, frame))
             except queue.Full:
                 self._pending.pop(request_id, None)
+                if priority == "low":
+                    self._pending_low -= 1
+                    raise RemoteError(429, "QUERY_CAPACITY_EXCEEDED", "read-only IPC outgoing queue is full") from None
                 raise RemoteError(429, "QUEUE_FULL", "IPC outgoing queue is full") from None
         try:
             if not pending["done"].wait(timeout):
@@ -121,7 +146,9 @@ class BridgeLink:
             return pending["result"]
         finally:
             with self._lock:
-                self._pending.pop(request_id, None)
+                removed = self._pending.pop(request_id, None)
+                if removed is not None and removed.get("priority") == "low":
+                    self._pending_low -= 1
 
     def _fail_pending(self, code, message):
         with self._lock:
@@ -149,6 +176,7 @@ class BridgeLink:
             self.peer_ready = False
             self.last_heartbeat = 0
             self.last_error = getattr(exc, "code", type(exc).__name__)
+        self._high_send_streak = 0
         self._fail_pending("IPC_DISCONNECTED", "IPC disconnected; execution may have occurred")
         if self._endpoint is not None:
             self._endpoint.close()
@@ -243,8 +271,8 @@ class BridgeLink:
         session = self.session_id
         if session and boot_id == self.boot_id:
             try:
-                self._outgoing.put_nowait((session, dict(type="ack", session_id=session,
-                                                       boot_id=boot_id, seq=seq)))
+                self._outgoing_high.put_nowait((session, dict(type="ack", session_id=session,
+                                                            boot_id=boot_id, seq=seq)))
             except queue.Full:
                 # The peer retains the event. Retry its ACK on the next pump.
                 self._ack_dirty = True
@@ -275,6 +303,21 @@ class BridgeLink:
                     self.last_error = getattr(exc, "code", "EVENT_PERSISTENCE_UNAVAILABLE")
                     self._stop.wait(.1)
 
+    def _next_outgoing(self):
+        if self._high_send_streak >= 16:
+            try:
+                return "low", self._outgoing_low.get_nowait()
+            except queue.Empty:
+                pass
+        try:
+            return "high", self._outgoing_high.get_nowait()
+        except queue.Empty:
+            pass
+        try:
+            return "low", self._outgoing_low.get_nowait()
+        except queue.Empty:
+            return None, None
+
     def _run(self):
         next_open = 0
         try:
@@ -290,10 +333,10 @@ class BridgeLink:
                     for frame in self._endpoint.poll():
                         self._frame(frame)
                     for _ in range(32):
-                        try:
-                            session, frame = self._outgoing.get_nowait()
-                        except queue.Empty:
+                        lane, item = self._next_outgoing()
+                        if item is None:
                             break
+                        session, frame = item
                         if not session or session != self.session_id:
                             continue
                         if frame.get("type") == "request":
@@ -302,6 +345,10 @@ class BridgeLink:
                                 if p is None or p["done"].is_set() or time.monotonic() >= p["deadline"]:
                                     continue
                         self._endpoint.send(frame)
+                        if lane == "high":
+                            self._high_send_streak += 1
+                        else:
+                            self._high_send_streak = 0
                     # ACKs are cumulative; send only on advance, reconnect, or prior queue-full retry.
                     acked = self._acked.get(self.boot_id, 0)
                     if acked and self.session_id and (self._ack_dirty or self._ack_sent.get(self.boot_id, 0) < acked):

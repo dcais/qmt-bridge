@@ -1,4 +1,5 @@
 """Single HTTP surface preserving the Feed and Order wire contracts."""
+import asyncio
 from contextlib import asynccontextmanager
 import json
 import threading
@@ -8,11 +9,11 @@ from urllib.parse import parse_qs, unquote
 
 from fastapi import FastAPI, Request
 from fastapi.responses import Response
-from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
 
 from .auth import BearerAuthMiddleware, validate_token
 from .config import Config
+from .executors import BridgeExecutors
 from .feed.requests import FEED_METHODS
 from .feed.service import FeedService
 from .transport.pipe.client import BridgeLink, RemoteError
@@ -38,9 +39,11 @@ class BridgeHost:
         self.on_authority_lost = on_authority_lost
         self.logger = AsyncOrderLogger(config.log_directory)
         self.feed_link = BridgeLink(config.pipe_name("feed"), "feed", config.bridge_id,
-                                    config.account_id, logger=self.log)
+                                    config.account_id, logger=self.log,
+                                    low_priority_max_pending=None)
         self.order_link = BridgeLink(config.pipe_name("order"), "order", config.bridge_id,
-                                     config.account_id, logger=self.log)
+                                     config.account_id, logger=self.log,
+                                     low_priority_max_pending=config.order_ipc_read_max_in_flight)
         settings = dict(config.settings, request_timeout_seconds=config.request_timeout)
         self.order = OrderService(config.account_id, config.pg_config, settings,
                                   self.order_link, logger=self.log,
@@ -49,7 +52,9 @@ class BridgeHost:
         self.order_link.on_event = self.order.observe_remote
         self.order_link.on_gap = self.order.report_gap
         self.feed = None
-        self.command_slots = threading.BoundedSemaphore(128)
+        self.command_slots = threading.BoundedSemaphore(config.order_command_max_in_flight)
+        self._command_slot_local = threading.local()
+        self.executors = BridgeExecutors(config, command_slots=self.command_slots)
 
     def _handle_authority_lost(self, error_code):
         self.exit_code = (
@@ -91,6 +96,15 @@ class BridgeHost:
         self.feed_link.stop()
         self.order_link.stop()
         self.order.runtime.stopped_event.wait(self.config.request_timeout + 2)
+        self.executors.shutdown(wait=True)
+        # Drain any DB connections returned to the pool by in-flight HTTP threads after repo.close().
+        repo = getattr(self.order.runtime, "repo", None)
+        close_pool = getattr(repo, "_close_pool", None)
+        if callable(close_pool):
+            try:
+                close_pool()
+            except Exception:
+                pass
         self.lifecycle = "STOPPED"
         self.logger.request_stop()
         self.logger.join(2)
@@ -101,7 +115,8 @@ class BridgeHost:
                       http_lifecycle=self.lifecycle, instance_id=self.instance_id,
                       account_id=self.config.account_id, schedule_settings=self.config.settings,
                       logging=self.logger.health(), feed=self.feed_link.health(),
-                      order=self.order_link.health(), bridge={"id": self.config.bridge_id,
+                      order=self.order_link.health(), executors=self.executors.health(),
+                      bridge={"id": self.config.bridge_id,
                       "instance_id": self.instance_id, "lifecycle": self.lifecycle})
         return result
 
@@ -115,7 +130,16 @@ class BridgeHost:
         if self.lifecycle != "RUNNING":
             raise RemoteError(503, "ORDER_STOPPING", "IPC bridge is stopping")
         if method in ORDER_METHODS:
-            command = method in ("submit_order", "cancel_order") and verb == "POST"
+            slot_local = getattr(self, "_command_slot_local", None)
+            slot_held = (
+                isinstance(slot_local, threading.local)
+                and getattr(slot_local, "acquired", False) is True
+            )
+            command = (
+                method in ("submit_order", "cancel_order")
+                and verb == "POST"
+                and not slot_held
+            )
             if command and not self.command_slots.acquire(False):
                 raise RemoteError(429, "COMMAND_CAPACITY_EXCEEDED", "command capacity reached; retry with the same id")
             try:
@@ -143,19 +167,34 @@ def create_app(config=None, host=None, on_authority_lost=None):
     config = config or Config.from_env()
     validate_token(config.token)
     host = host or BridgeHost(config, on_authority_lost=on_authority_lost)
+    host_executors = getattr(host, "executors", None)
+    owned_executors = None
+    if isinstance(host_executors, BridgeExecutors):
+        executors = host_executors
+    else:
+        slots = getattr(host, "command_slots", None)
+        if not isinstance(slots, threading.Semaphore):
+            slots = None
+        owned_executors = BridgeExecutors(config, command_slots=slots)
+        executors = owned_executors
 
     @asynccontextmanager
     async def lifespan(app):
-        await run_in_threadpool(host.start)
+        await asyncio.to_thread(host.start)
         try:
             yield
         finally:
-            await run_in_threadpool(host.stop)
+            try:
+                await asyncio.to_thread(host.stop)
+            finally:
+                if owned_executors is not None:
+                    await asyncio.to_thread(owned_executors.shutdown, True)
 
     app = FastAPI(title="QMT IPC Bridge", lifespan=lifespan,
                   docs_url=None, redoc_url=None, openapi_url=None,
                   redirect_slashes=False)
     app.state.bridge = host
+    app.state.executors = executors
 
     @app.exception_handler(HTTPException)
     async def http_error(request, exc):
@@ -169,6 +208,7 @@ def create_app(config=None, host=None, on_authority_lost=None):
         method = parts[0] if len(parts) == 1 else None
         feed = method in FEED_METHODS and method not in ORDER_METHODS
         status = 500
+        lane_name = "control"
         try:
             if request.method not in ("GET", "POST"):
                 raise RemoteError(405, "METHOD_NOT_ALLOWED", "only GET and POST are supported")
@@ -207,7 +247,29 @@ def create_app(config=None, host=None, on_authority_lost=None):
                     raise RemoteError(400, "INVALID_JSON", "request body must be UTF-8 JSON") from None
                 if not isinstance(params, dict):
                     raise RemoteError(400, "INVALID_PARAMS", "JSON body must be an object")
-            status, payload = await run_in_threadpool(host.handle, method, params, request.method)
+            lane_name = executors.lane_for(method, request.method)
+            lifecycle = getattr(host, "lifecycle", None)
+            if method != "health" and isinstance(lifecycle, str) and lifecycle != "RUNNING":
+                raise RemoteError(503, "ORDER_STOPPING", "IPC bridge is stopping")
+            if lane_name == "control":
+                status, payload = host.handle(method, params, request.method)
+            elif lane_name == "order_command":
+                def _invoke_command():
+                    slot_local = getattr(host, "_command_slot_local", None)
+                    if isinstance(slot_local, threading.local):
+                        previous = getattr(slot_local, "acquired", False)
+                        slot_local.acquired = True
+                        try:
+                            return host.handle(method, params, request.method)
+                        finally:
+                            slot_local.acquired = previous
+                    return host.handle(method, params, request.method)
+
+                status, payload = await executors.get_lane(lane_name).run(_invoke_command)
+            else:
+                status, payload = await executors.get_lane(lane_name).run(
+                    host.handle, method, params, request.method
+                )
             return json_response(status, payload, feed=feed)
         except Exception as exc:
             if all(hasattr(exc, key) for key in ("status", "code", "message")):
@@ -216,13 +278,13 @@ def create_app(config=None, host=None, on_authority_lost=None):
             status = 503
             # Never expose database driver text, configuration or connection credentials.
             host.log("ERROR", "Request failed", request_id=request_id, method=method,
-                     error_type=type(exc).__name__)
+                     lane=lane_name, error_type=type(exc).__name__)
             return error_response(503, "PERSISTENCE_UNAVAILABLE" if method in ORDER_METHODS else "QMT_ERROR",
                                   "bridge could not complete the request")
         finally:
             level = "DEBUG" if method == "health" and status < 400 else "INFO"
             host.log(level, "Request finished", request_id=request_id, method=method,
-                     status=status, elapsed_ms=round((time.monotonic() - began) * 1000, 2))
+                     lane=lane_name, status=status, elapsed_ms=round((time.monotonic() - began) * 1000, 2))
 
     # Preserve repeated/trailing slash normalization, without FastAPI redirects.
     verbs = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "CONNECT"]

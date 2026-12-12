@@ -22,6 +22,44 @@ class Config:
     settings: dict = field(default_factory=lambda: dict(
         submit_batch_size=10, cancel_batch_size=10, reconcile_batch_size=100,
         schedule_budget_ms=50, reconcile_interval_seconds=30))
+    feed_workers: int = 32
+    feed_max_in_flight: int = 64
+    order_command_workers: int = 16
+    order_command_max_in_flight: int = 128
+    order_ipc_read_workers: int = 8
+    order_ipc_read_max_in_flight: int = 8
+    order_db_read_workers: int = 8
+    order_db_read_max_in_flight: int = 16
+
+    def __post_init__(self):
+        lane_specs = (
+            ("feed_workers", "QMT_BRIDGE_FEED_WORKERS", 1, 128),
+            ("feed_max_in_flight", "QMT_BRIDGE_FEED_MAX_IN_FLIGHT", 1, 128),
+            ("order_command_workers", "QMT_BRIDGE_ORDER_COMMAND_WORKERS", 1, 128),
+            ("order_command_max_in_flight", "QMT_BRIDGE_ORDER_COMMAND_MAX_IN_FLIGHT", 1, 512),
+            ("order_ipc_read_workers", "QMT_BRIDGE_ORDER_IPC_READ_WORKERS", 1, 64),
+            ("order_ipc_read_max_in_flight", "QMT_BRIDGE_ORDER_IPC_READ_MAX_IN_FLIGHT", 1, 64),
+            ("order_db_read_workers", "QMT_BRIDGE_ORDER_DB_READ_WORKERS", 1, 64),
+            ("order_db_read_max_in_flight", "QMT_BRIDGE_ORDER_DB_READ_MAX_IN_FLIGHT", 1, 128),
+        )
+        for attr, env_name, minimum, maximum in lane_specs:
+            val = getattr(self, attr)
+            if type(val) is not int:
+                raise ValueError(env_name + " must be a positive integer")
+            if not minimum <= val <= maximum:
+                raise ValueError(env_name + " is outside its valid range")
+        lane_pairs = (
+            ("feed_workers", "feed_max_in_flight", "QMT_BRIDGE_FEED_WORKERS", "QMT_BRIDGE_FEED_MAX_IN_FLIGHT"),
+            ("order_command_workers", "order_command_max_in_flight",
+             "QMT_BRIDGE_ORDER_COMMAND_WORKERS", "QMT_BRIDGE_ORDER_COMMAND_MAX_IN_FLIGHT"),
+            ("order_ipc_read_workers", "order_ipc_read_max_in_flight",
+             "QMT_BRIDGE_ORDER_IPC_READ_WORKERS", "QMT_BRIDGE_ORDER_IPC_READ_MAX_IN_FLIGHT"),
+            ("order_db_read_workers", "order_db_read_max_in_flight",
+             "QMT_BRIDGE_ORDER_DB_READ_WORKERS", "QMT_BRIDGE_ORDER_DB_READ_MAX_IN_FLIGHT"),
+        )
+        for workers_attr, cap_attr, workers_env, cap_env in lane_pairs:
+            if getattr(self, cap_attr) < getattr(self, workers_attr):
+                raise ValueError(f"{cap_env} must be >= {workers_env}")
 
     def pipe_name(self, role):
         if role not in ("feed", "order"):
@@ -84,5 +122,13 @@ class Config:
                    request_timeout=integer("REQUEST_TIMEOUT", 10),
                    download_timeout=integer("DOWNLOAD_TIMEOUT", 120),
                    timeout_keep_alive=integer("TIMEOUT_KEEP_ALIVE", 10),
+                   feed_workers=integer("FEED_WORKERS", 32, 128),
+                   feed_max_in_flight=integer("FEED_MAX_IN_FLIGHT", 64, 128),
+                   order_command_workers=integer("ORDER_COMMAND_WORKERS", 16, 128),
+                   order_command_max_in_flight=integer("ORDER_COMMAND_MAX_IN_FLIGHT", 128, 512),
+                   order_ipc_read_workers=integer("ORDER_IPC_READ_WORKERS", 8, 64),
+                   order_ipc_read_max_in_flight=integer("ORDER_IPC_READ_MAX_IN_FLIGHT", 8, 64),
+                   order_db_read_workers=integer("ORDER_DB_READ_WORKERS", 8, 64),
+                   order_db_read_max_in_flight=integer("ORDER_DB_READ_MAX_IN_FLIGHT", 16, 128),
                    log_level=level, log_directory=value("LOG_DIRECTORY", "var/log/ipc_bridge"),
                    settings=settings)

@@ -1,8 +1,11 @@
 """External durable order service; the link carries only QMT operations and facts."""
+from contextlib import contextmanager
 import queue
 import threading
 
-from service.ipc_bridge.ipc_protocol.order_queries import METHODS, normalize_request
+from service.ipc_bridge.ipc_protocol.order_queries import (
+    METHODS, normalize_request, qmt_history_capabilities,
+)
 from service.ipc_bridge.ipc_protocol.order_common import OrderError, copy_json, iso_datetime
 from .evidence import evidence_sample
 from .runtime import OrderRuntime
@@ -12,19 +15,142 @@ class RemoteQmtAdapter:
     def __init__(self, link, timeout=10):
         self.link = link
         self.timeout = timeout
-        self.apis = {}
+        self._apis = {}
         self.log_context = {}
         self.authority = None
+        self._caps_lock = threading.Lock()
+        self._caps_session_id = None
+        self._caps_inflight = {}
+        self._local = threading.local()
+
+    def _current_session_id(self):
+        session_id = getattr(self.link, 'session_id', None)
+        return session_id if isinstance(session_id, str) and bool(session_id) else None
+
+    def clear_capabilities(self):
+        with self._caps_lock:
+            self._apis = {}
+            self._caps_session_id = None
+
+    @property
+    def apis(self):
+        snapshot = getattr(self._local, 'caps_snapshot', None)
+        if snapshot is not None:
+            return dict(snapshot)
+        with self._caps_lock:
+            if not getattr(self.link, 'ready', False):
+                self._apis = {}
+                self._caps_session_id = None
+                return {}
+            current_session = self._current_session_id()
+            if (
+                current_session is not None
+                and self._caps_session_id is not None
+                and self._caps_session_id != current_session
+            ):
+                self._apis = {}
+                self._caps_session_id = None
+                return {}
+            return dict(self._apis)
+
+    @apis.setter
+    def apis(self, value):
+        with self._caps_lock:
+            self._apis = dict(value or {})
+            self._caps_session_id = self._current_session_id()
+
+    @contextmanager
+    def capabilities_snapshot(self):
+        snapshot = self.apis
+        previous = getattr(self._local, 'caps_snapshot', None)
+        self._local.caps_snapshot = snapshot
+        try:
+            yield snapshot
+        finally:
+            self._local.caps_snapshot = previous
 
     def available(self, name):
+        snapshot = getattr(self._local, 'caps_snapshot', None)
+        if snapshot is not None:
+            return bool(snapshot.get(name))
         return bool(self.apis.get(name))
 
     @property
     def execution_ready(self):
         return bool(getattr(self.link, 'execution_ready', self.link.ready))
 
-    def refresh_capabilities(self):
-        self.apis = self.link.call('order.capabilities', {}, timeout=self.timeout)
+    def refresh_capabilities(self, force=False):
+        flight = None
+        is_leader = False
+        requested_session = None
+
+        with self._caps_lock:
+            if not getattr(self.link, 'ready', False):
+                self._apis = {}
+                self._caps_session_id = None
+                return {}
+            requested_session = self._current_session_id()
+            if requested_session is not None:
+                if self._caps_session_id is not None and self._caps_session_id != requested_session:
+                    self._apis = {}
+                    self._caps_session_id = None
+                if not force and requested_session == self._caps_session_id and self._apis:
+                    return dict(self._apis)
+                existing = self._caps_inflight.get(requested_session)
+                if existing is not None and not force:
+                    flight = existing
+                else:
+                    flight = {'done': threading.Event(), 'apis': None, 'error': None}
+                    self._caps_inflight[requested_session] = flight
+                    is_leader = True
+            else:
+                is_leader = True
+
+        if not is_leader:
+            if not flight['done'].wait(self.timeout + 1.0):
+                raise OrderError(504, 'QMT_TIMEOUT', 'capabilities refresh timed out')
+            if flight['error'] is not None:
+                raise flight['error']
+            return self.apis
+
+        normalized = None
+        error = None
+        committed = False
+        try:
+            apis = self.link.call('order.capabilities', {}, timeout=self.timeout, priority='low')
+            if not isinstance(apis, dict):
+                raise OrderError(500, 'INVALID_QMT_RESULT', 'order.capabilities must return a dict')
+            normalized = dict(apis)
+        except BaseException as exc:
+            error = exc
+            raise
+        finally:
+            with self._caps_lock:
+                try:
+                    if error is None and normalized is not None:
+                        current_session = self._current_session_id()
+                        still_ready = bool(getattr(self.link, 'ready', False))
+                        if requested_session is not None:
+                            if still_ready and current_session == requested_session:
+                                self._apis = dict(normalized)
+                                self._caps_session_id = requested_session
+                                committed = True
+                        elif still_ready:
+                            self._apis = dict(normalized)
+                            self._caps_session_id = None
+                            committed = True
+                except BaseException as commit_exc:
+                    if error is None:
+                        error = commit_exc
+                    committed = False
+                finally:
+                    if flight is not None:
+                        flight['apis'] = dict(normalized) if committed else None
+                        flight['error'] = error
+                        if self._caps_inflight.get(requested_session) is flight:
+                            self._caps_inflight.pop(requested_session, None)
+                        flight['done'].set()
+        return dict(normalized) if committed else self.apis
 
     def _call(self, method, params, side_effect=False):
         metadata = dict(self.log_context)
@@ -138,10 +264,18 @@ class OrderService:
         if method == 'health':
             self.runtime.handle(method, params, verb)
             return 200, self.health()
-        if method == 'capabilities' and self.link.ready:
-            self.adapter.refresh_capabilities()
+        if method == 'capabilities':
+            if verb == 'GET' and not params:
+                self.adapter.refresh_capabilities()
+            with self.adapter.capabilities_snapshot():
+                return self.runtime.handle(method, params, verb)
         if method not in METHODS:
             return self.runtime.handle(method, params, verb)
+        if method == 'history_capabilities':
+            if verb != 'GET':
+                raise OrderError(405, 'METHOD_NOT_ALLOWED', 'this query only accepts GET')
+            normalize_request(method, params, allow_algo_string=True, account_id=self.runtime.account_id)
+            return 200, qmt_history_capabilities(self.adapter.apis)
         evidence = method in ('account_evidence_v1', 'positions_evidence_v1')
         if evidence and verb != 'GET':
             raise OrderError(405, 'METHOD_NOT_ALLOWED', 'evidence queries require GET')
@@ -151,7 +285,7 @@ class OrderService:
         started = iso_datetime()
         if evidence:
             request['method'] = method.replace('_evidence_v1', '')
-        raw = self.link.call('order.query', {'request': request}, timeout=self.adapter.timeout)
+        raw = self.link.call('order.query', {'request': request}, timeout=self.adapter.timeout, priority='low')
         if not evidence:
             return 200, raw
         result = evidence_sample(request['method'], request['params']['accountId'],
