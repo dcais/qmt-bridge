@@ -1,4 +1,5 @@
 """External pipe owner. HTTP/DB callers never touch pipe handles directly."""
+import math
 import queue
 import threading
 import time
@@ -16,7 +17,7 @@ class RemoteError(Exception):
 class BridgeLink:
     def __init__(self, name, role, bridge_id, account_id, *, endpoint_factory=PipeEndpoint,
                  logger=None, heartbeat_timeout=2.0,
-                 max_pending=128, low_priority_max_pending=None):
+                 max_pending=128, low_priority_max_pending=None, metrics=None):
         if type(max_pending) is not int or max_pending < 1:
             raise ValueError("max_pending must be a positive integer")
         if low_priority_max_pending is not None:
@@ -26,6 +27,7 @@ class BridgeLink:
         self.bridge_id, self.account_id = bridge_id, account_id
         self.endpoint_factory = endpoint_factory
         self.logger = logger or (lambda *args, **kwargs: None)
+        self.metrics = metrics
         self.heartbeat_timeout = heartbeat_timeout
         self.max_pending = max_pending
         self.low_priority_max_pending = low_priority_max_pending
@@ -34,6 +36,8 @@ class BridgeLink:
         self.capabilities = {}
         self.last_heartbeat = 0
         self.peer_ready = False
+        self.peer_qmt_ms = None
+        self.peer_authority_ready = None
         self.last_error = None
         self.peer_seen_count = None
         self.gap = False
@@ -84,6 +88,37 @@ class BridgeLink:
     def execution_ready(self):
         return self.ready and not self.peer_gap and self._gap_pending is None
 
+    def metrics_snapshot(self):
+        with self._lock:
+            return dict(
+                connected=self.session_id is not None,
+                ready=self.ready,
+                execution_ready=self.execution_ready,
+                role=self.role,
+                heartbeat_age_seconds=(
+                    max(0.0, time.monotonic() - self.last_heartbeat)
+                    if self.last_heartbeat else None
+                ),
+                queues={
+                    "pending": len(self._pending),
+                    "pending_low": self._pending_low,
+                    "outgoing_high": self._outgoing_high.qsize(),
+                    "outgoing_low": self._outgoing_low.qsize(),
+                    "events": self._events.qsize(),
+                },
+                peer_qmt_ms=self.peer_qmt_ms,
+                peer_authority_ready=self.peer_authority_ready,
+                seen_count=self.peer_seen_count,
+            )
+
+    def _record_call_metric(self, priority, outcome, duration_seconds):
+        metrics = self.metrics
+        if metrics is not None:
+            try:
+                metrics.record_ipc_call(self.role, priority, outcome, duration_seconds)
+            except Exception:
+                pass
+
     def start(self):
         if self._thread is not None:
             return
@@ -106,49 +141,70 @@ class BridgeLink:
     def call(self, method, params, timeout=10, metadata=None, priority="high"):
         if priority not in ("high", "low"):
             raise ValueError("priority must be 'high' or 'low'")
-        if not self.ready:
-            raise RemoteError(503, "EXECUTOR_NOT_READY", self.role + " IPC is not ready")
-        if self._gap_pending and method in ("order.submit", "order.cancel_action", "order.prepare_step"):
-            raise RemoteError(503, "EXECUTOR_NOT_READY", "IPC gap has not been recorded")
-        timeout = float(timeout)
-        if timeout <= 0:
-            raise RemoteError(504, "QMT_TIMEOUT", "QMT request deadline expired")
-        metadata = dict(metadata or {})
-        request_id = metadata.pop("request_id", None) or uuid.uuid4().hex
-        pending = {"done": threading.Event(), "deadline": time.monotonic() + timeout,
-                   "result": None, "error": None, "priority": priority}
-        with self._lock:
-            if priority == "low" and self.low_priority_max_pending is not None:
-                if self._pending_low >= self.low_priority_max_pending:
-                    raise RemoteError(429, "QUERY_CAPACITY_EXCEEDED", "read-only IPC query capacity reached")
-            if len(self._pending) >= self.max_pending or request_id in self._pending:
-                raise RemoteError(429, "QUEUE_FULL", "IPC request capacity reached")
-            session = self.session_id
-            frame = dict(metadata, type="request", session_id=session, request_id=request_id,
-                         method=method, params=params, expires_at=time.time() + timeout)
-            self._pending[request_id] = pending
-            if priority == "low":
-                self._pending_low += 1
-            outgoing = self._outgoing_low if priority == "low" else self._outgoing_high
-            try:
-                outgoing.put_nowait((session, frame))
-            except queue.Full:
-                self._pending.pop(request_id, None)
-                if priority == "low":
-                    self._pending_low -= 1
-                    raise RemoteError(429, "QUERY_CAPACITY_EXCEEDED", "read-only IPC outgoing queue is full") from None
-                raise RemoteError(429, "QUEUE_FULL", "IPC outgoing queue is full") from None
+        started = time.monotonic()
+        outcome = "error"
         try:
-            if not pending["done"].wait(timeout):
-                raise RemoteError(504, "QMT_TIMEOUT", "QMT did not finish in time; execution may have occurred")
-            if pending["error"] is not None:
-                raise pending["error"]
-            return pending["result"]
-        finally:
+            if not self.ready:
+                outcome = "not_ready"
+                raise RemoteError(503, "EXECUTOR_NOT_READY", self.role + " IPC is not ready")
+            if self._gap_pending and method in ("order.submit", "order.cancel_action", "order.prepare_step"):
+                outcome = "not_ready"
+                raise RemoteError(503, "EXECUTOR_NOT_READY", "IPC gap has not been recorded")
+            timeout = float(timeout)
+            if timeout <= 0:
+                outcome = "timeout"
+                raise RemoteError(504, "QMT_TIMEOUT", "QMT request deadline expired")
+            metadata = dict(metadata or {})
+            request_id = metadata.pop("request_id", None) or uuid.uuid4().hex
+            pending = {"done": threading.Event(), "deadline": time.monotonic() + timeout,
+                       "result": None, "error": None, "priority": priority}
             with self._lock:
-                removed = self._pending.pop(request_id, None)
-                if removed is not None and removed.get("priority") == "low":
-                    self._pending_low -= 1
+                if priority == "low" and self.low_priority_max_pending is not None:
+                    if self._pending_low >= self.low_priority_max_pending:
+                        outcome = "queue_full"
+                        raise RemoteError(429, "QUERY_CAPACITY_EXCEEDED", "read-only IPC query capacity reached")
+                if len(self._pending) >= self.max_pending or request_id in self._pending:
+                    outcome = "queue_full"
+                    raise RemoteError(429, "QUEUE_FULL", "IPC request capacity reached")
+                session = self.session_id
+                frame = dict(metadata, type="request", session_id=session, request_id=request_id,
+                             method=method, params=params, expires_at=time.time() + timeout)
+                self._pending[request_id] = pending
+                if priority == "low":
+                    self._pending_low += 1
+                outgoing = self._outgoing_low if priority == "low" else self._outgoing_high
+                try:
+                    outgoing.put_nowait((session, frame))
+                except queue.Full:
+                    self._pending.pop(request_id, None)
+                    if priority == "low":
+                        self._pending_low -= 1
+                        outcome = "queue_full"
+                        raise RemoteError(429, "QUERY_CAPACITY_EXCEEDED", "read-only IPC outgoing queue is full") from None
+                    outcome = "queue_full"
+                    raise RemoteError(429, "QUEUE_FULL", "IPC outgoing queue is full") from None
+            try:
+                if not pending["done"].wait(timeout):
+                    outcome = "timeout"
+                    raise RemoteError(504, "QMT_TIMEOUT", "QMT did not finish in time; execution may have occurred")
+                if pending["error"] is not None:
+                    err_code = getattr(pending["error"], "code", None)
+                    if err_code in ("IPC_DISCONNECTED", "IPC_STOPPING"):
+                        outcome = "disconnected"
+                    elif err_code == "QMT_TIMEOUT":
+                        outcome = "timeout"
+                    else:
+                        outcome = "error"
+                    raise pending["error"]
+                outcome = "ok"
+                return pending["result"]
+            finally:
+                with self._lock:
+                    removed = self._pending.pop(request_id, None)
+                    if removed is not None and removed.get("priority") == "low":
+                        self._pending_low -= 1
+        finally:
+            self._record_call_metric(priority, outcome, max(0.0, time.monotonic() - started))
 
     def _fail_pending(self, code, message):
         with self._lock:
@@ -157,8 +213,13 @@ class BridgeLink:
                     pending["error"] = RemoteError(503, code, message)
                     pending["done"].set()
 
-    def _mark_gap(self, reason):
+    def _mark_gap(self, reason, *, _retry=False):
         self.gap = True
+        if not _retry and self.metrics is not None:
+            try:
+                self.metrics.record_ipc_gap(self.role, reason)
+            except Exception:
+                pass
         if self.on_gap is not None:
             self._gap_pending = reason
             try:
@@ -171,11 +232,20 @@ class BridgeLink:
 
     def _disconnect(self, exc):
         was_connected = self.session_id is not None
+        had_endpoint = self._endpoint is not None
+        reason = getattr(exc, "code", type(exc).__name__)
         with self._lock:
             self.session_id = None
             self.peer_ready = False
+            self.peer_qmt_ms = None
+            self.peer_authority_ready = None
             self.last_heartbeat = 0
-            self.last_error = getattr(exc, "code", type(exc).__name__)
+            self.last_error = reason
+        if (was_connected or had_endpoint) and self.metrics is not None:
+            try:
+                self.metrics.record_ipc_disconnect(self.role, reason)
+            except Exception:
+                pass
         self._high_send_streak = 0
         self._fail_pending("IPC_DISCONNECTED", "IPC disconnected; execution may have occurred")
         if self._endpoint is not None:
@@ -199,6 +269,8 @@ class BridgeLink:
             self.boot_id = frame["boot_id"]
             self.peer_gap = False
             self.peer_seen_count = None
+            self.peer_qmt_ms = None
+            self.peer_authority_ready = None
             self._ack_sent.pop(self.boot_id, None)
             self._ack_dirty = False
             if len(self._acked) > 16:
@@ -216,13 +288,24 @@ class BridgeLink:
                 or frame.get("boot_id") != self.boot_id):
             return
         if kind == "heartbeat":
-            self.last_heartbeat = time.monotonic()
-            self.peer_ready = frame.get("ready") is True
-            self.peer_gap = frame.get("gap") is True
-            if "seen_count" in frame:
-                self.peer_seen_count = frame.get("seen_count")
-            self.capabilities = frame.get("capabilities", self.capabilities)
-            self.last_error = None
+            with self._lock:
+                self.last_heartbeat = time.monotonic()
+                self.peer_ready = frame.get("ready") is True
+                self.peer_gap = frame.get("gap") is True
+                if "seen_count" in frame:
+                    self.peer_seen_count = frame.get("seen_count")
+                if "authority_ready" in frame:
+                    self.peer_authority_ready = frame.get("authority_ready") is True
+                qmt_ms = frame.get("qmt_ms")
+                if (
+                    isinstance(qmt_ms, (int, float))
+                    and not isinstance(qmt_ms, bool)
+                    and math.isfinite(qmt_ms)
+                    and qmt_ms >= 0
+                ):
+                    self.peer_qmt_ms = float(qmt_ms)
+                self.capabilities = frame.get("capabilities", self.capabilities)
+                self.last_error = None
             if frame.get("gap") and not self.gap:
                 self._mark_gap("QMT_EVENT_GAP")
         elif kind == "authority_challenge":
@@ -324,7 +407,7 @@ class BridgeLink:
             while not self._stop.is_set():
                 try:
                     if self._gap_pending and time.monotonic() >= self._next_gap_retry:
-                        self._mark_gap(self._gap_pending)
+                        self._mark_gap(self._gap_pending, _retry=True)
                     if self._endpoint is None:
                         if time.monotonic() < next_open:
                             self._stop.wait(.02)

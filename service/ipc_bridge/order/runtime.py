@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """外部持久命令与 IPC 调度器；Last modified: 2026-09-26。"""
+from contextlib import contextmanager
 import datetime as dt
 import os
 import queue
@@ -97,11 +98,12 @@ class LocalExecutorLock:
 class OrderRuntime:
     def __init__(self, apis, context, account_id, pg_config=None, logger=None,
                  repository=None, local_lock=None, clock=None, settings=None, adapter=None,
-                 on_authority_lost=None):
+                 on_authority_lost=None, metrics=None):
         self.apis = apis
         self.account_id = account_id
         self.config = pg_config
         self.logger = logger or (lambda *args, **kwargs: None)
+        self.metrics = metrics
         if adapter is None:
             raise ValueError("OrderRuntime requires an explicit IPC adapter")
         self.adapter = adapter
@@ -132,7 +134,23 @@ class OrderRuntime:
         self.settings = dict(submit_batch_size=10, cancel_batch_size=10, reconcile_batch_size=100,
                              schedule_budget_ms=50, reconcile_interval_seconds=30)
         self.settings.update(settings or {})
-        self.background = OrderBackground(self, on_authority_lost=on_authority_lost)
+        self.background = OrderBackground(self, on_authority_lost=on_authority_lost, metrics=metrics)
+
+    @contextmanager
+    def _timed_admission_lock(self, method):
+        wait_started = time.monotonic()
+        self.admission_lock.acquire()
+        try:
+            wait_seconds = max(0.0, time.monotonic() - wait_started)
+            metrics = self.metrics
+            if metrics is not None:
+                try:
+                    metrics.record_admission_lock_wait(method, wait_seconds)
+                except Exception:
+                    pass
+            yield
+        finally:
+            self.admission_lock.release()
 
     def initialize(self):
         """仅启动后台；连接、恢复和执行权检查不占用 QMT 回调。"""
@@ -310,7 +328,7 @@ class OrderRuntime:
                 if existing["request_hash"] != fingerprint(request):
                     raise OrderError(409, "IDEMPOTENCY_CONFLICT", "client_order_id has a different request")
                 return 200, public_order(existing, True)
-            with self.admission_lock:
+            with self._timed_admission_lock("submit_order"):
                 self._runtime_require_ready()
                 self._runtime_smart_window(request)
                 created, document = self.repo.accept_order(request)
@@ -322,7 +340,7 @@ class OrderRuntime:
         if method == "cancel_order":
             request = normalize_cancel(params, self.account_id)
             # 恢复期间仍可保存撤单意图；新 QMT 副作用由调度器恢复门闩控制。
-            with self.admission_lock:
+            with self._timed_admission_lock("cancel_order"):
                 if self.stop_event.is_set():
                     raise OrderError(503, "ORDER_STOPPING", "order executor is stopping")
                 status, result = self.repo.request_cancel(request)

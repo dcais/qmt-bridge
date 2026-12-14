@@ -3,7 +3,7 @@ from dataclasses import dataclass, field
 import os
 import re
 
-from .auth import validate_token
+from .auth import validate_optional_token, validate_token
 
 
 @dataclass(frozen=True)
@@ -30,6 +30,7 @@ class Config:
     order_ipc_read_max_in_flight: int = 8
     order_db_read_workers: int = 8
     order_db_read_max_in_flight: int = 16
+    metrics_token: str | None = field(default=None, repr=False)
 
     def __post_init__(self):
         lane_specs = (
@@ -117,8 +118,10 @@ class Config:
         if level not in ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"):
             raise ValueError("invalid QMT_BRIDGE_LOG_LEVEL")
         token = validate_token(value("TOKEN", None))
+        metrics_token = validate_optional_token(value("METRICS_TOKEN", None))
         return cls(host=host, port=integer("PORT", 8888, 65535),
-                   bridge_id=bridge_id, account_id=account, token=token, pg_config=pg,
+                   bridge_id=bridge_id, account_id=account, token=token,
+                   metrics_token=metrics_token, pg_config=pg,
                    request_timeout=integer("REQUEST_TIMEOUT", 10),
                    download_timeout=integer("DOWNLOAD_TIMEOUT", 120),
                    timeout_keep_alive=integer("TIMEOUT_KEEP_ALIVE", 10),

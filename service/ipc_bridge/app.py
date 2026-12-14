@@ -11,11 +11,12 @@ from fastapi import FastAPI, Request
 from fastapi.responses import Response
 from starlette.exceptions import HTTPException
 
-from .auth import BearerAuthMiddleware, validate_token
+from .auth import BearerAuthMiddleware, validate_optional_token, validate_token
 from .config import Config
 from .executors import BridgeExecutors
 from .feed.requests import FEED_METHODS
 from .feed.service import FeedService
+from .metrics import BridgeMetrics
 from .transport.pipe.client import BridgeLink, RemoteError
 from service.ipc_bridge.ipc_protocol.order_queries import METHODS as ORDER_QUERIES
 from .order.async_log import AsyncOrderLogger
@@ -38,16 +39,20 @@ class BridgeHost:
         self.exit_code = 0
         self.on_authority_lost = on_authority_lost
         self.logger = AsyncOrderLogger(config.log_directory)
+        self.metrics = BridgeMetrics(host=self)
         self.feed_link = BridgeLink(config.pipe_name("feed"), "feed", config.bridge_id,
                                     config.account_id, logger=self.log,
-                                    low_priority_max_pending=None)
+                                    low_priority_max_pending=None,
+                                    metrics=self.metrics)
         self.order_link = BridgeLink(config.pipe_name("order"), "order", config.bridge_id,
                                      config.account_id, logger=self.log,
-                                     low_priority_max_pending=config.order_ipc_read_max_in_flight)
+                                     low_priority_max_pending=config.order_ipc_read_max_in_flight,
+                                     metrics=self.metrics)
         settings = dict(config.settings, request_timeout_seconds=config.request_timeout)
         self.order = OrderService(config.account_id, config.pg_config, settings,
                                   self.order_link, logger=self.log,
-                                  on_authority_lost=self._handle_authority_lost)
+                                  on_authority_lost=self._handle_authority_lost,
+                                  metrics=self.metrics)
         self.order_link.authorize = self.order.authorize_lease
         self.order_link.on_event = self.order.observe_remote
         self.order_link.on_gap = self.order.report_gap
@@ -166,6 +171,7 @@ def error_response(status, code, message):
 def create_app(config=None, host=None, on_authority_lost=None):
     config = config or Config.from_env()
     validate_token(config.token)
+    metrics_token = validate_optional_token(getattr(config, "metrics_token", None))
     host = host or BridgeHost(config, on_authority_lost=on_authority_lost)
     host_executors = getattr(host, "executors", None)
     owned_executors = None
@@ -177,6 +183,9 @@ def create_app(config=None, host=None, on_authority_lost=None):
             slots = None
         owned_executors = BridgeExecutors(config, command_slots=slots)
         executors = owned_executors
+    metrics = getattr(host, "metrics", None)
+    if metrics is None:
+        metrics = BridgeMetrics(host=host, executors=executors)
 
     @asynccontextmanager
     async def lifespan(app):
@@ -195,6 +204,7 @@ def create_app(config=None, host=None, on_authority_lost=None):
                   redirect_slashes=False)
     app.state.bridge = host
     app.state.executors = executors
+    app.state.metrics = metrics
 
     @app.exception_handler(HTTPException)
     async def http_error(request, exc):
@@ -208,6 +218,7 @@ def create_app(config=None, host=None, on_authority_lost=None):
         method = parts[0] if len(parts) == 1 else None
         feed = method in FEED_METHODS and method not in ORDER_METHODS
         status = 500
+        error_code = None
         lane_name = "control"
         try:
             if request.method not in ("GET", "POST"):
@@ -219,7 +230,7 @@ def create_app(config=None, host=None, on_authority_lost=None):
                 params = {key: values[0] if len(values) == 1 else values
                           for key, values in parse_qs(query, keep_blank_values=True).items()}
             else:
-                if method in ("health", "get_history_trade_detail_data", "history_capabilities"):
+                if method in ("health", "metrics", "get_history_trade_detail_data", "history_capabilities"):
                     raise RemoteError(405, "METHOD_NOT_ALLOWED", "this query only accepts GET")
                 if not feed and query:
                     raise RemoteError(400, "INVALID_PARAMS", "POST query params are unsupported")
@@ -249,8 +260,21 @@ def create_app(config=None, host=None, on_authority_lost=None):
                     raise RemoteError(400, "INVALID_PARAMS", "JSON body must be an object")
             lane_name = executors.lane_for(method, request.method)
             lifecycle = getattr(host, "lifecycle", None)
-            if method != "health" and isinstance(lifecycle, str) and lifecycle != "RUNNING":
+            if method not in ("health", "metrics") and isinstance(lifecycle, str) and lifecycle != "RUNNING":
                 raise RemoteError(503, "ORDER_STOPPING", "IPC bridge is stopping")
+            if method == "metrics":
+                if request.method != "GET":
+                    raise RemoteError(405, "METHOD_NOT_ALLOWED", "metrics only accepts GET")
+                if params:
+                    raise RemoteError(400, "INVALID_PARAMS", "metrics accepts no query parameters")
+                body, content_type = metrics.render_prometheus()
+                status = 200
+                return Response(
+                    body,
+                    status_code=200,
+                    media_type=content_type,
+                    headers={"Cache-Control": "no-store"},
+                )
             if lane_name == "control":
                 status, payload = host.handle(method, params, request.method)
             elif lane_name == "order_command":
@@ -274,21 +298,39 @@ def create_app(config=None, host=None, on_authority_lost=None):
         except Exception as exc:
             if all(hasattr(exc, key) for key in ("status", "code", "message")):
                 status = exc.status
+                error_code = exc.code
                 return error_response(status, exc.code, exc.message)
             status = 503
+            error_code = "PERSISTENCE_UNAVAILABLE" if method in ORDER_METHODS else "QMT_ERROR"
             # Never expose database driver text, configuration or connection credentials.
             host.log("ERROR", "Request failed", request_id=request_id, method=method,
                      lane=lane_name, error_type=type(exc).__name__)
-            return error_response(503, "PERSISTENCE_UNAVAILABLE" if method in ORDER_METHODS else "QMT_ERROR",
-                                  "bridge could not complete the request")
+            return error_response(503, error_code, "bridge could not complete the request")
         finally:
-            level = "DEBUG" if method == "health" and status < 400 else "INFO"
+            elapsed_s = max(0.0, time.monotonic() - began)
+            try:
+                metrics.record_http_request(
+                    method=method,
+                    lane=lane_name,
+                    status=status,
+                    error_code=error_code,
+                    duration_seconds=elapsed_s,
+                )
+            except Exception:
+                pass
+            level = "DEBUG" if method in ("health", "metrics") and status < 400 else "INFO"
             host.log(level, "Request finished", request_id=request_id, method=method,
-                     lane=lane_name, status=status, elapsed_ms=round((time.monotonic() - began) * 1000, 2))
+                     lane=lane_name, status=status, elapsed_ms=round(elapsed_s * 1000, 2))
 
     # Preserve repeated/trailing slash normalization, without FastAPI redirects.
     verbs = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "CONNECT"]
     app.add_api_route("/", dispatch, methods=verbs)
     app.add_api_route("/{path:path}", dispatch, methods=verbs)
-    app.add_middleware(BearerAuthMiddleware, token=config.token, host=host)
+    app.add_middleware(
+        BearerAuthMiddleware,
+        token=config.token,
+        host=host,
+        metrics_token=metrics_token,
+        metrics=metrics,
+    )
     return app

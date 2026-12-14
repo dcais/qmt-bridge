@@ -9,6 +9,7 @@ from .transport.pipe.client import RemoteError
 
 CONTROL_METHODS = frozenset({
     "health",
+    "metrics",
     "get_download_status",
     "history_capabilities",
 })

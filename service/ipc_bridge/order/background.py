@@ -37,9 +37,10 @@ def _background_current_day_covered(document, day):
 
 
 class OrderBackground(object):
-    def __init__(self, runtime, on_authority_lost=None):
+    def __init__(self, runtime, on_authority_lost=None, metrics=None):
         self.r = runtime
         self.on_authority_lost = on_authority_lost
+        self.metrics = metrics if metrics is not None else getattr(runtime, 'metrics', None)
         self.queues = {kind: queue.Queue(128) for kind in ('cancel', 'submit', 'prepare', 'query')}
         self.results = queue.Queue(128)
         self.capacity = threading.BoundedSemaphore(128)
@@ -155,6 +156,14 @@ class OrderBackground(object):
                     and self.r.clock() < grant[2]
                     and (directive is None or directive.get('authority') == grant[:2]))
 
+    def _record_authority_check(self, outcome, duration_seconds):
+        metrics = self.metrics if self.metrics is not None else getattr(self.r, 'metrics', None)
+        if metrics is not None:
+            try:
+                metrics.record_authority_check(outcome, duration_seconds)
+            except Exception:
+                pass
+
     def _authority(self):
         r = self.r
         identity = None
@@ -170,7 +179,17 @@ class OrderBackground(object):
                         identity = (r.instance_id, result['epoch'])
                     # 发放期限从检查开始算；阻塞 SQL 不得延长旧授权。
                     began = r.clock()
-                    r.repo.check_executor()
+                    check_started = time.monotonic()
+                    try:
+                        r.repo.check_executor()
+                    except Exception as check_exc:
+                        check_code = getattr(check_exc, 'code', 'EXECUTOR_LOCK_LOST')
+                        self._record_authority_check(
+                            'timeout' if check_code == 'EXECUTOR_CHECK_TIMEOUT' else 'error',
+                            max(0.0, time.monotonic() - check_started),
+                        )
+                        raise
+                    self._record_authority_check('ok', max(0.0, time.monotonic() - check_started))
                     consecutive_timeouts = 0
                     if r.last_error == 'EXECUTOR_CHECK_TIMEOUT':
                         r.last_error = None

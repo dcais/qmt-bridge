@@ -19,30 +19,44 @@ UNAUTHORIZED_HEADERS = (
 _BEARER_PREFIX = b"Bearer "
 
 
-def validate_token(token):
-    """Validate QMT_BRIDGE_TOKEN without exposing its value in error messages."""
+def validate_token(token, env_name="QMT_BRIDGE_TOKEN"):
+    """Validate a static Bearer token without exposing its value in error messages."""
     if not isinstance(token, str) or not token:
-        raise ValueError("QMT_BRIDGE_TOKEN must be a non-empty string")
+        raise ValueError("{} must be a non-empty string".format(env_name))
     if any(ch.isspace() for ch in token):
-        raise ValueError("QMT_BRIDGE_TOKEN must not contain whitespace")
+        raise ValueError("{} must not contain whitespace".format(env_name))
     if not all(0x21 <= ord(ch) <= 0x7E for ch in token):
-        raise ValueError("QMT_BRIDGE_TOKEN must contain only printable ASCII characters")
+        raise ValueError("{} must contain only printable ASCII characters".format(env_name))
     if len(token) < MIN_TOKEN_LENGTH:
         raise ValueError(
-            "QMT_BRIDGE_TOKEN must be at least {} characters".format(MIN_TOKEN_LENGTH)
+            "{} must be at least {} characters".format(env_name, MIN_TOKEN_LENGTH)
         )
     return token
+
+
+def validate_optional_token(token, env_name="QMT_BRIDGE_METRICS_TOKEN"):
+    """Validate an optional static Bearer token; None or empty string means disabled."""
+    if token is None or token == "":
+        return None
+    return validate_token(token, env_name=env_name)
 
 
 class BearerAuthMiddleware:
     """Pure ASGI middleware enforcing static Bearer token auth on all HTTP requests."""
 
     def __init__(self, app, token, host=None, log_burst=10, log_window_seconds=60.0,
-                 clock=time.monotonic):
+                 clock=time.monotonic, metrics_token=None, metrics=None):
         validate_token(token)
+        validated_metrics = validate_optional_token(
+            metrics_token, env_name="QMT_BRIDGE_METRICS_TOKEN"
+        )
         self.app = app
         self._expected_bytes = token.encode("ascii")
+        self._metrics_bytes = (
+            validated_metrics.encode("ascii") if validated_metrics is not None else None
+        )
         self._host = host
+        self._metrics = metrics
         self._log_burst = log_burst
         self._log_window_seconds = log_window_seconds
         self._clock = clock
@@ -51,22 +65,55 @@ class BearerAuthMiddleware:
         self._emitted_in_window = 0
         self._suppressed = 0
 
-    def _is_authorized(self, scope):
+    def _authorize(self, scope):
         auth_values = [
             value
             for name, value in scope.get("headers", ())
             if isinstance(name, (bytes, bytearray)) and bytes(name).lower() == b"authorization"
         ]
-        if len(auth_values) != 1:
-            return False
+        if not auth_values:
+            return False, "missing_header"
+        if len(auth_values) > 1:
+            return False, "duplicate_header"
         raw_value = auth_values[0]
         if not isinstance(raw_value, (bytes, bytearray)):
-            return False
+            return False, "malformed_header"
         raw_bytes = bytes(raw_value)
         if not raw_bytes.startswith(_BEARER_PREFIX):
-            return False
+            return False, "malformed_header"
         provided = raw_bytes[len(_BEARER_PREFIX):]
-        return bool(provided) and secrets.compare_digest(provided, self._expected_bytes)
+        if not provided:
+            return False, "malformed_header"
+        primary_match = secrets.compare_digest(provided, self._expected_bytes)
+        metrics_match = (
+            self._metrics_bytes is not None
+            and secrets.compare_digest(provided, self._metrics_bytes)
+        )
+        if primary_match:
+            return True, None
+        if metrics_match:
+            raw_path = scope.get("raw_path")
+            if (
+                scope.get("method") == "GET"
+                and scope.get("path") == "/metrics"
+                and raw_path in (None, b"/metrics")
+            ):
+                return True, None
+            return False, "insufficient_scope"
+        return False, "invalid_token"
+
+    def _is_authorized(self, scope):
+        allowed, _reason = self._authorize(scope)
+        return allowed
+
+    def _record_failure_metric(self, reason):
+        metrics = self._metrics if self._metrics is not None else getattr(self._host, "metrics", None)
+        record_fn = getattr(metrics, "record_auth_failure", None)
+        if callable(record_fn):
+            try:
+                record_fn(reason)
+            except Exception:
+                pass
 
     def _acquire_log_slot(self):
         if self._log_burst <= 0:
@@ -87,7 +134,7 @@ class BearerAuthMiddleware:
             self._suppressed += 1
             return False, 0
 
-    def _log_failure(self, scope):
+    def _log_failure(self, scope, reason="invalid_token"):
         log_fn = getattr(self._host, "log", None)
         if not callable(log_fn):
             return
@@ -102,6 +149,7 @@ class BearerAuthMiddleware:
             "method": scope.get("method", ""),
             "path": scope.get("path", ""),
             "status": 401,
+            "reason": reason,
         }
         if suppressed:
             fields["suppressed"] = suppressed
@@ -111,10 +159,12 @@ class BearerAuthMiddleware:
         if scope.get("type") != "http":
             await self.app(scope, receive, send)
             return
-        if self._is_authorized(scope):
+        allowed, reason = self._authorize(scope)
+        if allowed:
             await self.app(scope, receive, send)
             return
-        self._log_failure(scope)
+        self._record_failure_metric(reason)
+        self._log_failure(scope, reason=reason)
         await send({
             "type": "http.response.start",
             "status": 401,

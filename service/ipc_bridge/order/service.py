@@ -182,13 +182,14 @@ class RemoteQmtAdapter:
 
 class OrderService:
     def __init__(self, account_id, pg_config, settings, link, logger=None,
-                 repository=None, local_lock=None, on_authority_lost=None):
+                 repository=None, local_lock=None, on_authority_lost=None, metrics=None):
         self.link = link
         self.adapter = RemoteQmtAdapter(link, (settings or {}).get('request_timeout_seconds', 10))
         self.runtime = OrderRuntime({}, None, account_id, pg_config, logger,
                                     repository=repository, local_lock=local_lock,
                                     settings=settings, adapter=self.adapter,
-                                    on_authority_lost=on_authority_lost)
+                                    on_authority_lost=on_authority_lost,
+                                    metrics=metrics)
         self.worker = None
 
     def start(self):

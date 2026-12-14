@@ -40,6 +40,7 @@ QMT 原生方法在 QMT 内的 `IPC_FEED`、`IPC_ORDER` 策略执行；数据库
 | `QMT_BRIDGE_ID` | 桥名，用于确定管道名称，默认 `default` |
 | `QMT_BRIDGE_ACCOUNT_ID` | 策略绑定账户，建议字符串形式保留前导零 |
 | `QMT_BRIDGE_TOKEN` | **必填**；HTTP Bearer 认证令牌，至少 32 个可打印 ASCII 字符且不含空白字符 |
+| `QMT_BRIDGE_METRICS_TOKEN` | 可选；专用于 `GET /metrics` 的只读 Bearer 令牌（非空时同样要求 ≥32 个可打印 ASCII 字符且不含空白字符）。配置后 `GET /metrics` 同时接受该只读令牌与主 `QMT_BRIDGE_TOKEN`，但任何其他业务接口或非 `GET` 请求使用 `QMT_BRIDGE_METRICS_TOKEN` 均严格返回 `401` |
 | `QMT_BRIDGE_PG_HOST/PORT/DATABASE/USER/PASSWORD` | 外部 PostgreSQL 配置，固定 schema 为 `qmt_order` |
 | `QMT_BRIDGE_REQUEST_TIMEOUT` | 普通 IPC 请求等待秒数，默认 `10` |
 | `QMT_BRIDGE_DOWNLOAD_TIMEOUT` | 下载开始投递 IPC 后等待秒数，默认 `120` |
@@ -117,6 +118,7 @@ GET 重复参数可表示数组。POST Feed 以 JSON 为准，不合并 query；
 | 分组 | 方法 | 动词 |
 | --- | --- | --- |
 | 健康 | `health` | GET，无参数 |
+| 监控指标 | `metrics` | GET，无参数；返回 Prometheus 文本格式（`Cache-Control: no-store`） |
 | 板块与日历 | `get_sector_list`、`get_stock_list_in_sector`、`get_trading_dates` | GET / POST |
 | 证券资料 | `get_instrument_detail`、`get_instrument_details` | GET / POST |
 | 复权及权重 | `get_divid_factors`、`get_divid_factors_batch`、`get_weight_in_index`、`get_weights_in_index` | GET / POST |
@@ -169,6 +171,13 @@ curl.exe -G -H "Authorization: Bearer $env:QMT_BRIDGE_TOKEN" "http://127.0.0.1:7
 
 ## 5. 健康与交易状态
 
+`GET /metrics` 为 Prometheus / OpenMetrics 只读指标端点：
+
+- 仅接受 `GET` 且无 query 参数（其他动词返回 `405`，携带 query 参数返回 `400`），响应头固定携带 `Cache-Control: no-store`。
+- 走 `control` 泳道事件循环直通，仅采集进程内纯内存状态快照（零 `admission_lock`、零 PostgreSQL 查询、零 IPC RPC），即使业务泳道饱和或下单锁被占用也能快速返回。
+- 推荐为 Prometheus 配置独立只读令牌 `QMT_BRIDGE_METRICS_TOKEN`（最小权限，仅放行 `GET /metrics`，其余接口一律 `401`）；未配置时复用 `QMT_BRIDGE_TOKEN`。
+- **远程 IIS / ARR 反代穿透检查（如 prd `https://<host>:8888 -> http://127.0.0.1:8889`）**：确认 URL Rewrite 规则覆盖 `/metrics`（例如全路径 `(.*)` → `http://127.0.0.1:8889/{R:1}`），保留 `Authorization` 请求头，不对 `Cache-Control: no-store` 做输出缓存，并建议保持 gzip 压缩开启以降低公网抓取带宽。
+
 `GET /health` 返回 200 只代表成功取得状态快照。应进一步检查：
 
 - `bridge.id` 是否为目标环境，`bridge.lifecycle` 是否为 `RUNNING`。
@@ -187,7 +196,7 @@ HTTP 202 的交易受理是数据库事务提交，不是 QMT 已接单或已成
 
 HTTP 入口按业务性质划分为四个独立有界线程池泳道加事件循环直通层，避免慢行情或密集只读查询拖垮交易命令与健康检查：
 
-- **`control`（事件循环直通）**：`health`、`get_download_status`、`history_capabilities`（本地直接返回静态能力字典，不发 IPC）以及未知方法/非法动词快速错误，不占用业务线程池。
+- **`control`（事件循环直通）**：`health`、`metrics`、`get_download_status`、`history_capabilities`（本地直接返回静态能力字典，不发 IPC）以及未知方法/非法动词快速错误，不占用业务线程池。`GET /metrics` 仅读取内存快照，不获取 `admission_lock`、不查 PostgreSQL、不发 IPC RPC，成功日志降级为 `DEBUG`。
 - **`order_command`**（默认 16 线程 / 容量 128）：`POST /submit_order`、`POST /cancel_order`，超限返回 `429 COMMAND_CAPACITY_EXCEEDED`。
 - **`order_db_read`**（默认 8 线程 / 容量 16）：`order`、`orders`、`order_events`、`order_events_evidence_v1`、`order_events_compact_v1`、`order_event_source_v1`、`recovery_evidence_v1`、`order_fee_evidence_v1`，超限返回 `429 QUERY_CAPACITY_EXCEEDED`。
 - **`order_ipc_read`**（默认 8 线程 / 容量 8）：`account`、`positions`、`account_evidence_v1`、`positions_evidence_v1`、`get_smart_algo_param`、`capabilities`（同 `session_id` 会话级缓存，减少重复 IPC）、`get_history_trade_detail_data`，超限返回 `429 QUERY_CAPACITY_EXCEEDED`。
@@ -221,6 +230,7 @@ service/ipc_bridge/            # 外部服务及独立的 QMT 策略源码
 ├── auth.py                   # Bearer Token 认证中间件与令牌校验
 ├── config.py                 # 外部配置
 ├── executors.py              # 四泳道有界线程池执行器（BoundedLane / BridgeExecutors）
+├── metrics.py                # 零阻塞 Prometheus 指标注册表与内存快照 Collector
 ├── feed/                     # 行情请求、任务管理
 ├── order/                    # 订单业务、持久化、对账与外部日志
 ├── transport/
