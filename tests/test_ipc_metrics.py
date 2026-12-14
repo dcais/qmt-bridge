@@ -762,7 +762,11 @@ def test_order_background_authority_check_records_ok_timeout_and_error():
         "66027616",
         repository=_Repo(),
         adapter=_Adapter(),
-        settings={"authority_check_max_timeouts": 3},
+        settings={
+            "authority_check_max_timeouts": 3,
+            "authority_lease_seconds": 0.75,
+            "authority_check_interval_seconds": 0.15,
+        },
         metrics=metrics,
     )
     runtime.background.schema_ready.set()

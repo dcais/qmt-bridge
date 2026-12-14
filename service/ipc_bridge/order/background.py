@@ -4,6 +4,7 @@
 队列只承载普通快照。容量令牌覆盖排队、QMT 在途和待持久结果整个生命期。
 """
 import datetime as dt
+import math
 import queue
 import threading
 import time
@@ -11,6 +12,48 @@ import uuid
 
 from service.ipc_bridge.ipc_protocol.order_common import OrderError, copy_json, iso_datetime, parse_timestamp, qmt_exception_details, utc_now
 from .state import pending_cancellations, recompute_order, observation_identifiers, restore_terminal_reconciliation
+
+
+DEFAULT_AUTHORITY_LEASE_SECONDS = 10.0
+DEFAULT_AUTHORITY_CHECK_INTERVAL_SECONDS = 1.0
+MAX_AUTHORITY_LEASE_SECONDS = 300.0
+
+
+def validate_authority_lease_settings(lease_seconds, check_interval_seconds):
+    """Validate authority lease duration and renewal check interval (fail-closed)."""
+    specs = (
+        (lease_seconds, "QMT_BRIDGE_AUTHORITY_LEASE_SECONDS"),
+        (check_interval_seconds, "QMT_BRIDGE_AUTHORITY_CHECK_INTERVAL_SECONDS"),
+    )
+    parsed = []
+    for raw, env_name in specs:
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            raise ValueError(env_name + " must be a positive finite number")
+        val = float(raw)
+        if not math.isfinite(val) or val <= 0:
+            raise ValueError(env_name + " must be a positive finite number")
+        if val > MAX_AUTHORITY_LEASE_SECONDS:
+            raise ValueError(f"{env_name} must be <= {MAX_AUTHORITY_LEASE_SECONDS:g}")
+        parsed.append(val)
+    lease, interval = parsed
+    if lease < interval * 2.0:
+        raise ValueError(
+            "QMT_BRIDGE_AUTHORITY_LEASE_SECONDS must be >= 2 * "
+            "QMT_BRIDGE_AUTHORITY_CHECK_INTERVAL_SECONDS"
+        )
+    return lease, interval
+
+
+def resolve_authority_lease_settings(settings):
+    """Read and validate authority lease settings from a runtime settings dict."""
+    mapping = settings if isinstance(settings, dict) else {}
+    return validate_authority_lease_settings(
+        mapping.get("authority_lease_seconds", DEFAULT_AUTHORITY_LEASE_SECONDS),
+        mapping.get(
+            "authority_check_interval_seconds",
+            DEFAULT_AUTHORITY_CHECK_INTERVAL_SECONDS,
+        ),
+    )
 
 
 def _background_current_day_covered(document, day):
@@ -39,6 +82,7 @@ def _background_current_day_covered(document, day):
 class OrderBackground(object):
     def __init__(self, runtime, on_authority_lost=None, metrics=None):
         self.r = runtime
+        resolve_authority_lease_settings(getattr(runtime, 'settings', None))
         self.on_authority_lost = on_authority_lost
         self.metrics = metrics if metrics is not None else getattr(runtime, 'metrics', None)
         self.queues = {kind: queue.Queue(128) for kind in ('cancel', 'submit', 'prepare', 'query')}
@@ -170,6 +214,17 @@ class OrderBackground(object):
         consecutive_timeouts = 0
         max_check_timeouts = max(1, int(r.settings.get('authority_check_max_timeouts', 15)))
         try:
+            try:
+                lease_seconds, check_interval_seconds = resolve_authority_lease_settings(r.settings)
+            except ValueError:
+                r.last_error = 'INVALID_AUTHORITY_CONFIG'
+                self.authority_error = 'INVALID_AUTHORITY_CONFIG'
+                self._log(
+                    'ERROR',
+                    'Invalid order authority lease configuration',
+                    error_code='INVALID_AUTHORITY_CONFIG',
+                )
+                raise
             while not self.authority_stop.is_set():
                 if not self.schema_ready.wait(.05):
                     continue
@@ -194,7 +249,7 @@ class OrderBackground(object):
                     if r.last_error == 'EXECUTOR_CHECK_TIMEOUT':
                         r.last_error = None
                         self._log('INFO', 'Order authority check recovered')
-                    self.grant = identity + (began + .75,)
+                    self.grant = identity + (began + lease_seconds,)
                 except Exception as exc:
                     self.grant = None
                     code = getattr(exc, 'code', 'EXECUTOR_LOCK_LOST')
@@ -214,7 +269,7 @@ class OrderBackground(object):
                     self.authority_error = terminal_code
                     self._log('ERROR', 'Order authority lost', error_code=terminal_code)
                     break
-                self.authority_stop.wait(.15)
+                self.authority_stop.wait(check_interval_seconds)
         finally:
             self.grant = None
             try:

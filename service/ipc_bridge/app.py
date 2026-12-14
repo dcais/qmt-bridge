@@ -48,7 +48,12 @@ class BridgeHost:
                                      config.account_id, logger=self.log,
                                      low_priority_max_pending=config.order_ipc_read_max_in_flight,
                                      metrics=self.metrics)
-        settings = dict(config.settings, request_timeout_seconds=config.request_timeout)
+        settings = dict(
+            config.settings,
+            request_timeout_seconds=config.request_timeout,
+            authority_lease_seconds=config.authority_lease_seconds,
+            authority_check_interval_seconds=config.authority_check_interval_seconds,
+        )
         self.order = OrderService(config.account_id, config.pg_config, settings,
                                   self.order_link, logger=self.log,
                                   on_authority_lost=self._handle_authority_lost,

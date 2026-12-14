@@ -288,6 +288,8 @@ class NonblockingRuntimeTests(unittest.TestCase):
 
     def test_lost_advisory_authority_revokes_grant(self):
         runtime = self.runtime()
+        runtime.settings['authority_lease_seconds'] = 0.75
+        runtime.settings['authority_check_interval_seconds'] = 0.15
         runtime.repo.check_executor.side_effect = [True, RuntimeError('connection lost')]
         runtime.initialize()
         self.wait(lambda: runtime.initialized)
@@ -298,6 +300,8 @@ class NonblockingRuntimeTests(unittest.TestCase):
     def test_transient_check_timeout_recovers_without_reacquire_or_shutdown(self):
         lost = []
         runtime = self.runtime()
+        runtime.settings['authority_lease_seconds'] = 0.75
+        runtime.settings['authority_check_interval_seconds'] = 0.15
         runtime.background.on_authority_lost = lost.append
         recovered = threading.Event()
         calls = []

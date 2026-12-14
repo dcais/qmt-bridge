@@ -13,7 +13,12 @@ from decimal import Decimal, ROUND_HALF_UP
 from service.ipc_bridge.ipc_protocol.order_common import OrderError, copy_json, fingerprint, iso_datetime, parse_timestamp, public_order, qmt_exception_details, utc_now
 from .contracts import normalize_order, normalize_cancel, capabilities
 from service.ipc_bridge.ipc_protocol.order_queries import qmt_history_capabilities
-from .background import OrderBackground
+from .background import (
+    DEFAULT_AUTHORITY_CHECK_INTERVAL_SECONDS,
+    DEFAULT_AUTHORITY_LEASE_SECONDS,
+    OrderBackground,
+    resolve_authority_lease_settings,
+)
 from .compact_events import COMPACT_VOID, compact_source_ref, project_event
 from .evidence import EvidenceCursors, evidence_capabilities, evidence_fee
 from .repository import PostgresRepository
@@ -131,9 +136,16 @@ class OrderRuntime:
         self.next_reconcile = 0
         self.next_initialize = 0
         self.confirmation_timeout = 30
-        self.settings = dict(submit_batch_size=10, cancel_batch_size=10, reconcile_batch_size=100,
-                             schedule_budget_ms=50, reconcile_interval_seconds=30)
+        self.settings = dict(
+            submit_batch_size=10, cancel_batch_size=10, reconcile_batch_size=100,
+            schedule_budget_ms=50, reconcile_interval_seconds=30,
+            authority_lease_seconds=DEFAULT_AUTHORITY_LEASE_SECONDS,
+            authority_check_interval_seconds=DEFAULT_AUTHORITY_CHECK_INTERVAL_SECONDS,
+        )
         self.settings.update(settings or {})
+        lease_seconds, check_interval_seconds = resolve_authority_lease_settings(self.settings)
+        self.settings["authority_lease_seconds"] = lease_seconds
+        self.settings["authority_check_interval_seconds"] = check_interval_seconds
         self.background = OrderBackground(self, on_authority_lost=on_authority_lost, metrics=metrics)
 
     @contextmanager

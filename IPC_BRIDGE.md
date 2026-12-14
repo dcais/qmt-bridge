@@ -45,6 +45,8 @@ QMT 原生方法在 QMT 内的 `IPC_FEED`、`IPC_ORDER` 策略执行；数据库
 | `QMT_BRIDGE_REQUEST_TIMEOUT` | 普通 IPC 请求等待秒数，默认 `10` |
 | `QMT_BRIDGE_DOWNLOAD_TIMEOUT` | 下载开始投递 IPC 后等待秒数，默认 `120` |
 | `QMT_BRIDGE_TIMEOUT_KEEP_ALIVE` | HTTP Keep-Alive 空闲保持秒数（传给 Uvicorn `timeout_keep_alive`），默认 `10`（正整数） |
+| `QMT_BRIDGE_AUTHORITY_LEASE_SECONDS` | 执行权本地租约时长（秒），默认 `10`（有限正数，上限 `300`；须满足 `lease >= 2 * check_interval`）。租约截止时间仍从发起 `check_executor()` 前的单调时钟 `began` 起算，慢 SQL 或阻塞查询消耗租约余量而不会顺延旧授权 |
+| `QMT_BRIDGE_AUTHORITY_CHECK_INTERVAL_SECONDS` | 执行权 PG 续期间隔（秒），默认 `1`（有限正数，上限 `300`；须满足 `lease >= 2 * check_interval`）。控制 `OrderBackground._authority()` 每次检查 `pg_locks` 后的等待间隔 |
 | `QMT_BRIDGE_FEED_WORKERS` | 行情泳道（`feed`）工作线程数，默认 `32`（`1..128`） |
 | `QMT_BRIDGE_FEED_MAX_IN_FLIGHT` | 行情泳道最大在途请求数，默认 `64`（`feed_workers..128`） |
 | `QMT_BRIDGE_ORDER_COMMAND_WORKERS` | 交易命令泳道（`order_command`）工作线程数，默认 `16`（`1..128`） |
@@ -183,6 +185,7 @@ curl.exe -G -H "Authorization: Bearer $env:QMT_BRIDGE_TOKEN" "http://127.0.0.1:7
 - `bridge.id` 是否为目标环境，`bridge.lifecycle` 是否为 `RUNNING`。
 - `feed.ready`、`order.ready` 是否为 true。
 - 交易需要 `database_available`、`executor_owned`、`recovery_complete`、`accepting_orders` 等状态满足要求。
+- 执行权续期依赖 PostgreSQL 会话级 `pg_try_advisory_lock` 与落库 `executor_epoch` 校验；本地租约时长由 `QMT_BRIDGE_AUTHORITY_LEASE_SECONDS`（默认 `10` 秒）控制、PG 续期间隔由 `QMT_BRIDGE_AUTHORITY_CHECK_INTERVAL_SECONDS`（默认 `1` 秒）控制（强制约束 `lease >= 2 * check_interval`，启动与运行时均严格 fail-closed 校验）。每次续期的租约截止时间严格从 `check_executor()` 发起前起算，阻塞 SQL 不会延长旧授权；`/health` 的 `authority_remaining_ms` 与 `/metrics` 的 `qmt_bridge_authority_remaining_seconds` 实时反映剩余本地租约时间。
 - `feed/order.pending_requests` 为正在等待结果的 IPC 请求数；`order.pending_low_requests` 与 `order.low_priority_max_pending` 为 Order 通道当前低优只读查询在途数与配额上限。
 - `executors` 展示 `order_command`、`order_ipc_read`、`order_db_read`、`feed` 四个有界泳道的 `max_workers`、`capacity`、`active`、`queued`、`rejected` 实时指标。
 - `logging.dropped`、`logging.write_errors` 为外部日志丢弃与写入失败计数。

@@ -1,9 +1,15 @@
 """External-process configuration. Never bundled into a QMT strategy."""
 from dataclasses import dataclass, field
+import math
 import os
 import re
 
 from .auth import validate_optional_token, validate_token
+from .order.background import (
+    DEFAULT_AUTHORITY_CHECK_INTERVAL_SECONDS,
+    DEFAULT_AUTHORITY_LEASE_SECONDS,
+    validate_authority_lease_settings,
+)
 
 
 @dataclass(frozen=True)
@@ -31,6 +37,8 @@ class Config:
     order_db_read_workers: int = 8
     order_db_read_max_in_flight: int = 16
     metrics_token: str | None = field(default=None, repr=False)
+    authority_lease_seconds: float = DEFAULT_AUTHORITY_LEASE_SECONDS
+    authority_check_interval_seconds: float = DEFAULT_AUTHORITY_CHECK_INTERVAL_SECONDS
 
     def __post_init__(self):
         lane_specs = (
@@ -61,6 +69,12 @@ class Config:
         for workers_attr, cap_attr, workers_env, cap_env in lane_pairs:
             if getattr(self, cap_attr) < getattr(self, workers_attr):
                 raise ValueError(f"{cap_env} must be >= {workers_env}")
+        lease_seconds, check_interval_seconds = validate_authority_lease_settings(
+            self.authority_lease_seconds,
+            self.authority_check_interval_seconds,
+        )
+        object.__setattr__(self, "authority_lease_seconds", lease_seconds)
+        object.__setattr__(self, "authority_check_interval_seconds", check_interval_seconds)
 
     def pipe_name(self, role):
         if role not in ("feed", "order"):
@@ -85,6 +99,24 @@ class Config:
             number = int(raw)
             if not 1 <= number <= maximum:
                 raise ValueError("QMT_BRIDGE_" + key + " is outside its valid range")
+            return number
+
+        def positive_float(key, default):
+            raw = value(key, str(default))
+            if (
+                not isinstance(raw, str)
+                or not raw
+                or not raw.isascii()
+                or raw != raw.strip()
+                or "_" in raw
+            ):
+                raise ValueError("QMT_BRIDGE_" + key + " must be a positive finite number")
+            try:
+                number = float(raw)
+            except ValueError:
+                raise ValueError("QMT_BRIDGE_" + key + " must be a positive finite number") from None
+            if not math.isfinite(number) or number <= 0:
+                raise ValueError("QMT_BRIDGE_" + key + " must be a positive finite number")
             return number
 
         bridge_id = value("ID", "default")
@@ -133,5 +165,12 @@ class Config:
                    order_ipc_read_max_in_flight=integer("ORDER_IPC_READ_MAX_IN_FLIGHT", 8, 64),
                    order_db_read_workers=integer("ORDER_DB_READ_WORKERS", 8, 64),
                    order_db_read_max_in_flight=integer("ORDER_DB_READ_MAX_IN_FLIGHT", 16, 128),
+                   authority_lease_seconds=positive_float(
+                       "AUTHORITY_LEASE_SECONDS", DEFAULT_AUTHORITY_LEASE_SECONDS
+                   ),
+                   authority_check_interval_seconds=positive_float(
+                       "AUTHORITY_CHECK_INTERVAL_SECONDS",
+                       DEFAULT_AUTHORITY_CHECK_INTERVAL_SECONDS,
+                   ),
                    log_level=level, log_directory=value("LOG_DIRECTORY", "var/log/ipc_bridge"),
                    settings=settings)
