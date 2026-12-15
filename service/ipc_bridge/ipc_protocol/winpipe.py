@@ -4,7 +4,9 @@ Endpoints are single-thread-owned. poll performs bounded nonblocking work;
 close cancels and drains outstanding operations before releasing their buffers.
 """
 import ctypes
+import math
 import os
+import threading
 from collections import deque
 from ctypes import wintypes as W
 
@@ -38,6 +40,12 @@ if os.name == "nt":
         fn.restype, fn.argtypes = result, args
         return fn
 
+    _WAIT_OBJECT_0 = 0x00000000
+    _WAIT_TIMEOUT = 0x00000102
+    _WAIT_FAILED = 0xFFFFFFFF
+    _MAXIMUM_WAIT_OBJECTS = 64
+    _MAX_WAIT_TIMEOUT_MS = 0xFFFFFFFE
+
     _create = _bind(_k, "CreateNamedPipeW", W.HANDLE,
                     [W.LPCWSTR, W.DWORD, W.DWORD, W.DWORD, W.DWORD, W.DWORD,
                      W.DWORD, ctypes.POINTER(SECURITY_ATTRIBUTES)])
@@ -46,6 +54,9 @@ if os.name == "nt":
     _event = _bind(_k, "CreateEventW", W.HANDLE, [W.LPVOID, W.BOOL, W.BOOL, W.LPCWSTR])
     _close = _bind(_k, "CloseHandle", W.BOOL, [W.HANDLE])
     _reset = _bind(_k, "ResetEvent", W.BOOL, [W.HANDLE])
+    _set_event = _bind(_k, "SetEvent", W.BOOL, [W.HANDLE])
+    _wait_multi = _bind(_k, "WaitForMultipleObjects", W.DWORD,
+                        [W.DWORD, ctypes.POINTER(W.HANDLE), W.BOOL, W.DWORD])
     _connect = _bind(_k, "ConnectNamedPipe", W.BOOL, [W.HANDLE, ctypes.POINTER(OVERLAPPED)])
     _read = _bind(_k, "ReadFile", W.BOOL,
                   [W.HANDLE, W.LPVOID, W.DWORD, ctypes.POINTER(W.DWORD), ctypes.POINTER(OVERLAPPED)])
@@ -95,6 +106,85 @@ def _security():
         _close(token)
 
 
+def wait_handles(handles, timeout_ms):
+    """Wait until any Windows handle in handles is signaled or timeout_ms elapses.
+
+    Returns the 0-based index of the signaled handle, or None on timeout.
+    Rejects non-finite/bool timeouts and clamps finite values to [0, 0xFFFFFFFE]
+    so callers can never accidentally pass INFINITE (0xFFFFFFFF) or wrap DWORD.
+    """
+    if os.name != "nt":
+        raise OSError("wait_handles requires Windows")
+    if isinstance(timeout_ms, bool) or not isinstance(timeout_ms, (int, float)):
+        raise ValueError("timeout_ms must be a finite number")
+    if isinstance(timeout_ms, float) and not math.isfinite(timeout_ms):
+        raise ValueError("timeout_ms must be a finite number")
+    if not handles:
+        return None
+    if len(handles) > _MAXIMUM_WAIT_OBJECTS:
+        raise ValueError("too many wait handles")
+    if timeout_ms < 0:
+        timeout = 0
+    elif timeout_ms > _MAX_WAIT_TIMEOUT_MS:
+        timeout = _MAX_WAIT_TIMEOUT_MS
+    else:
+        timeout = int(timeout_ms)
+    array_type = W.HANDLE * len(handles)
+    array = array_type(*handles)
+    result = _wait_multi(len(handles), array, False, timeout)
+    if result == _WAIT_TIMEOUT:
+        return None
+    if result == _WAIT_FAILED:
+        raise _error()
+    if _WAIT_OBJECT_0 <= result < _WAIT_OBJECT_0 + len(handles):
+        return int(result - _WAIT_OBJECT_0)
+    return None
+
+
+class PipeWakeEvent(object):
+    """Thread-safe Windows manual-reset event for waking WaitForMultipleObjects."""
+
+    def __init__(self):
+        if os.name != "nt":
+            raise OSError("Windows wake events require Windows")
+        handle = _event(None, True, False, None)
+        if not handle:
+            raise _error()
+        self._handle = handle
+        self._lock = threading.Lock()
+        self._closed = False
+
+    @property
+    def handle(self):
+        return self._handle
+
+    def set(self):
+        with self._lock:
+            if self._closed or not self._handle:
+                return False
+            if not _set_event(self._handle):
+                raise _error()
+            return True
+
+    def reset(self):
+        with self._lock:
+            if self._closed or not self._handle:
+                return False
+            if not _reset(self._handle):
+                raise _error()
+            return True
+
+    def close(self):
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            handle = self._handle
+            self._handle = None
+            if handle:
+                _close(handle)
+
+
 class _Operation:
     def __init__(self):
         self.ov = OVERLAPPED()
@@ -126,6 +216,8 @@ class PipeEndpoint:
         self.queue = deque()
         self.queued_bytes = 0
         self.offset = 0
+        self._write_lock = None
+        self._stop_check = None
         self.ops = []
         try:
             for _ in range(3):
@@ -192,6 +284,11 @@ class PipeEndpoint:
         self.connected = True
         return True
 
+    def set_write_gate(self, lock, stop_check):
+        """Serialize first native WriteFile submission against external stop."""
+        self._write_lock = lock
+        self._stop_check = stop_check
+
     def _io(self, op, writing):
         if op.pending:
             count = self._complete(op)
@@ -207,10 +304,24 @@ class PipeEndpoint:
             else:
                 op.buffer = ctypes.create_string_buffer(65536)
             count_out = W.DWORD()
-            fn = _write if writing else _read
-            if not fn(self.handle, op.buffer, len(op.buffer), ctypes.byref(count_out),
-                      ctypes.byref(op.ov)):
-                error = ctypes.get_last_error()
+            if writing and self._write_lock is not None:
+                aborted = False
+                with self._write_lock:
+                    if self._stop_check is not None and self._stop_check():
+                        aborted = True
+                    else:
+                        ok = _write(self.handle, op.buffer, len(op.buffer),
+                                    ctypes.byref(count_out), ctypes.byref(op.ov))
+                        error = 0 if ok else ctypes.get_last_error()
+                if aborted:
+                    op.buffer = None
+                    return None
+            else:
+                fn = _write if writing else _read
+                ok = fn(self.handle, op.buffer, len(op.buffer),
+                        ctypes.byref(count_out), ctypes.byref(op.ov))
+                error = 0 if ok else ctypes.get_last_error()
+            if not ok:
                 if error == 997:
                     op.pending = True
                     return None
@@ -228,6 +339,50 @@ class PipeEndpoint:
         data = op.buffer.raw[:count]
         op.buffer = None
         return self.framer.feed(data)
+
+    def flush_writes(self, max_steps=16):
+        """Advance outbound writes nonblockingly without reading inbound frames.
+
+        Normal I/O only uses GetOverlappedResult(..., False). On pipe error,
+        close() cancels pending overlapped I/O and drains completion so kernel-
+        owned OVERLAPPED/buffer memory is never released prematurely.
+        """
+        if self.closed:
+            raise PipeDisconnected("endpoint is closed")
+        if not self.connected or (not self.queue and not self.write_op.pending):
+            return False
+        progressed = False
+        try:
+            for _ in range(max_steps):
+                if not self.queue and not self.write_op.pending:
+                    break
+                if self._io(self.write_op, True) is None:
+                    break
+                progressed = True
+            return progressed
+        except Exception:
+            self.close()
+            raise
+
+    def pending_wait_handles(self):
+        """Return only OVERLAPPED event handles for operations currently pending."""
+        if self.closed:
+            return []
+        handles = []
+        for op in self.ops:
+            if op.pending and op.ov.hEvent:
+                handles.append(op.ov.hEvent)
+        return handles
+
+    def needs_pump(self):
+        """Return True when nonblocking I/O can advance immediately without waiting."""
+        if self.closed:
+            return False
+        if self._stop_check is not None and self._stop_check():
+            return False
+        if not self.connected:
+            return (not self.server) or (not self.connect_op.pending)
+        return (not self.read_op.pending) or (bool(self.queue) and not self.write_op.pending)
 
     def poll(self):
         if self.closed:
@@ -252,6 +407,13 @@ class PipeEndpoint:
             raise
 
     def close(self):
+        """Close the pipe safely.
+
+        Exception/shutdown contract: while normal poll()/flush_writes() paths
+        never block, close() issues CancelIoEx and synchronously drains pending
+        local-pipe operations via GetOverlappedResult(..., True) before freeing
+        OVERLAPPED structures and buffers, preventing Windows kernel UAF.
+        """
         if self.closed:
             return
         self.closed = True

@@ -77,6 +77,20 @@ class QmtRuntime(object):
         value.setdefault('session_id', self.session_id)
         self.endpoint.send(value)
 
+    def _flush_writes(self, max_steps=16):
+        """Advance outbound writes nonblockingly without reading inbound frames.
+
+        Normal QMT hot paths never wait on handles, sleep, or call
+        GetOverlappedResult(..., True). Only on pipe error/disconnect does
+        PipeEndpoint.close() drain CancelIoEx synchronously for local pipes so
+        kernel-owned OVERLAPPED/buffer memory is released safely without UAF.
+        """
+        if self.closed or self.endpoint is None or not self.endpoint.connected:
+            return
+        flush = getattr(self.endpoint, 'flush_writes', None)
+        if callable(flush):
+            flush(max_steps=max_steps)
+
     def disconnect(self):
         if self.endpoint is not None:
             self.endpoint.close()
@@ -268,7 +282,10 @@ class QmtRuntime(object):
         self.inbox.extend(frames)
         while not self.closed and self.inbox and self.clock() - started < self.budget:
             self._frame(self.inbox.popleft())
-        if self.closed or not self.session_id:
+        if self.closed:
+            return
+        if not self.session_id:
+            self._flush_writes(max_steps=16 if self.clock() - started < self.budget else 1)
             return
         if self.clock() - started < self.budget:
             self._step_job()
@@ -297,3 +314,6 @@ class QmtRuntime(object):
                 break
             self._send(event)
             self.sent_seq = event['seq']
+        # Within tick budget flush up to 16 chunks; if budget is already spent,
+        # do a single bounded nonblocking WriteFile step and defer the rest.
+        self._flush_writes(max_steps=16 if self.clock() - started < self.budget else 1)

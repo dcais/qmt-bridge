@@ -1,11 +1,12 @@
 """External pipe owner. HTTP/DB callers never touch pipe handles directly."""
 import math
+import os
 import queue
 import threading
 import time
 import uuid
 
-from service.ipc_bridge.ipc_protocol.winpipe import PipeEndpoint
+from service.ipc_bridge.ipc_protocol.winpipe import PipeEndpoint, PipeWakeEvent, wait_handles
 
 
 class RemoteError(Exception):
@@ -49,6 +50,7 @@ class BridgeLink:
         self.on_gap = None
         self.on_late_result = None
         self._lock = threading.RLock()
+        self._lifecycle_lock = threading.Lock()
         self._pending = {}
         self._pending_low = 0
         self._outgoing_high = queue.Queue(256)
@@ -61,6 +63,8 @@ class BridgeLink:
         self._ack_sent = {}
         self._ack_dirty = False
         self._stop = threading.Event()
+        self._wake = threading.Event()
+        self._wake_event = None
         self._thread = self._event_thread = None
         self._endpoint = None
         self._ever_connected = False
@@ -119,24 +123,121 @@ class BridgeLink:
             except Exception:
                 pass
 
+    def _signal_wake(self):
+        self._wake.set()
+        wake_event = self._wake_event
+        if wake_event is not None:
+            try:
+                wake_event.set()
+            except OSError:
+                pass
+
+    def _clear_wake(self):
+        self._wake.clear()
+        wake_event = self._wake_event
+        if wake_event is not None:
+            wake_event.reset()
+
+    def _attach_write_gate(self, endpoint):
+        setter = getattr(endpoint, "set_write_gate", None)
+        if callable(setter):
+            setter(self._lock, self._stop.is_set)
+
     def start(self):
-        if self._thread is not None:
-            return
-        # Fail startup synchronously on duplicate owner or ACL failure.
-        self._endpoint = self.endpoint_factory(self.name, server=True)
-        self._thread = threading.Thread(target=self._run, name="ipc-" + self.role, daemon=True)
-        self._event_thread = threading.Thread(target=self._event_loop,
-                                             name="ipc-events-" + self.role, daemon=True)
-        self._thread.start()
-        self._event_thread.start()
+        failed_owner = None
+        try:
+            with self._lifecycle_lock:
+                if self._thread is not None or self._stop.is_set():
+                    return
+                # Fail startup synchronously on duplicate owner or ACL failure.
+                endpoint = self.endpoint_factory(self.name, server=True)
+                wake_event = None
+                owner_started = False
+                try:
+                    self._attach_write_gate(endpoint)
+                    if os.name == "nt" and callable(getattr(endpoint, "pending_wait_handles", None)):
+                        wake_event = PipeWakeEvent()
+                    self._endpoint = endpoint
+                    self._wake_event = wake_event
+                    owner_thread = threading.Thread(target=self._run, name="ipc-" + self.role, daemon=True)
+                    event_thread = threading.Thread(target=self._event_loop,
+                                                    name="ipc-events-" + self.role, daemon=True)
+                    owner_thread.start()
+                    owner_started = True
+                    self._thread = owner_thread
+                    event_thread.start()
+                    self._event_thread = event_thread
+                except Exception:
+                    try:
+                        if owner_started:
+                            failed_owner, _ = self._stop_locked()
+                        else:
+                            self._thread = None
+                            self._event_thread = None
+                            self._wake_event = None
+                            self._endpoint = None
+                            try:
+                                if wake_event is not None:
+                                    wake_event.close()
+                            finally:
+                                endpoint.close()
+                    except Exception:
+                        pass
+                    raise
+        except Exception:
+            if failed_owner is not None:
+                try:
+                    self._join_threads(failed_owner, None)
+                    with self._lifecycle_lock:
+                        self._cleanup_stopped_locked()
+                except Exception:
+                    pass
+            raise
+
+    def _stop_locked(self):
+        with self._lock:
+            self._stop.set()
+            self._fail_pending("IPC_STOPPING", "IPC bridge is stopping")
+        self._signal_wake()
+        return self._thread, self._event_thread
+
+    def _join_threads(self, owner_thread, event_thread):
+        current = threading.current_thread()
+        for thread in (owner_thread, event_thread):
+            if thread is not None and thread.ident is not None and thread is not current:
+                thread.join(3)
+
+    def _cleanup_stopped_locked(self):
+        if self._thread is None or not self._thread.is_alive():
+            endpoint = self._endpoint
+            self._endpoint = None
+            try:
+                if endpoint is not None:
+                    endpoint.close()
+            finally:
+                wake_event = self._wake_event
+                self._wake_event = None
+                if wake_event is not None:
+                    wake_event.close()
+            for q in (self._outgoing_high, self._outgoing_low):
+                while True:
+                    try:
+                        q.get_nowait()
+                    except queue.Empty:
+                        break
 
     def stop(self):
-        self._stop.set()
-        self._fail_pending("IPC_STOPPING", "IPC bridge is stopping")
-        if self._thread is not None:
-            self._thread.join(3)
-        if self._event_thread is not None:
-            self._event_thread.join(3)
+        current = threading.current_thread()
+        with self._lifecycle_lock:
+            owner_thread, event_thread = self._stop_locked()
+        # Re-entrant stop() from an internal worker thread (e.g., on_late_result / on_event)
+        # signals shutdown and returns immediately so the thread can unwind without waiting
+        # on sibling threads or deadlocking against an external stop()'s join().
+        if current is owner_thread or current is event_thread:
+            return
+        self._join_threads(owner_thread, event_thread)
+        with self._lifecycle_lock:
+            self._cleanup_stopped_locked()
 
     def call(self, method, params, timeout=10, metadata=None, priority="high"):
         if priority not in ("high", "low"):
@@ -159,6 +260,15 @@ class BridgeLink:
             pending = {"done": threading.Event(), "deadline": time.monotonic() + timeout,
                        "result": None, "error": None, "priority": priority}
             with self._lock:
+                if self._stop.is_set():
+                    outcome = "disconnected"
+                    raise RemoteError(503, "IPC_STOPPING", "IPC bridge is stopping")
+                if not self.ready:
+                    outcome = "not_ready"
+                    raise RemoteError(503, "EXECUTOR_NOT_READY", self.role + " IPC is not ready")
+                if self._gap_pending and method in ("order.submit", "order.cancel_action", "order.prepare_step"):
+                    outcome = "not_ready"
+                    raise RemoteError(503, "EXECUTOR_NOT_READY", "IPC gap has not been recorded")
                 if priority == "low" and self.low_priority_max_pending is not None:
                     if self._pending_low >= self.low_priority_max_pending:
                         outcome = "queue_full"
@@ -183,6 +293,7 @@ class BridgeLink:
                         raise RemoteError(429, "QUERY_CAPACITY_EXCEEDED", "read-only IPC outgoing queue is full") from None
                     outcome = "queue_full"
                     raise RemoteError(429, "QUEUE_FULL", "IPC outgoing queue is full") from None
+            self._signal_wake()
             try:
                 if not pending["done"].wait(timeout):
                     outcome = "timeout"
@@ -317,6 +428,7 @@ class BridgeLink:
                     challenge_id=frame.get("challenge_id"), authority=list(authority),
                     remaining_seconds=remaining))
         elif kind == "result":
+            late_cb = None
             with self._lock:
                 pending = self._pending.get(frame.get("request_id"))
                 if pending is not None and not pending["done"].is_set():
@@ -328,8 +440,10 @@ class BridgeLink:
                     else:
                         pending["result"] = frame.get("payload")
                     pending["done"].set()
-                elif self.on_late_result is not None:
-                    self.on_late_result(frame)
+                else:
+                    late_cb = self.on_late_result
+            if late_cb is not None:
+                late_cb(frame)
         elif kind == "event":
             seq = frame.get("seq")
             if not isinstance(seq, int) or isinstance(seq, bool) or seq < 1:
@@ -359,9 +473,11 @@ class BridgeLink:
             except queue.Full:
                 # The peer retains the event. Retry its ACK on the next pump.
                 self._ack_dirty = True
+                self._signal_wake()
             else:
                 self._ack_sent[boot_id] = max(self._ack_sent.get(boot_id, 0), seq)
                 self._ack_dirty = False
+                self._signal_wake()
 
     def _event_loop(self):
         while not self._stop.is_set():
@@ -401,6 +517,54 @@ class BridgeLink:
         except queue.Empty:
             return None, None
 
+    def _has_pending_ack(self):
+        acked = self._acked.get(self.boot_id, 0)
+        return bool(acked and self.session_id
+                    and (self._ack_dirty or self._ack_sent.get(self.boot_id, 0) < acked))
+
+    def _has_immediate_work(self):
+        if not self._outgoing_high.empty() or not self._outgoing_low.empty():
+            return True
+        if self._has_pending_ack():
+            return True
+        endpoint = self._endpoint
+        if endpoint is not None:
+            needs_pump = getattr(endpoint, "needs_pump", None)
+            if callable(needs_pump) and needs_pump():
+                return True
+        return False
+
+    def _wait_timeout(self, max_timeout):
+        timeout = max_timeout
+        if self._gap_pending:
+            timeout = min(timeout, max(0.0, self._next_gap_retry - time.monotonic()))
+        return timeout
+
+    def _wait_for_activity(self):
+        if self._stop.is_set() or self._has_immediate_work():
+            return
+        self._clear_wake()
+        # Re-check after clearing wake state to prevent lost wakeups.
+        if self._stop.is_set() or self._has_immediate_work():
+            return
+        endpoint = self._endpoint
+        wake_event = self._wake_event
+        pending_handles_fn = getattr(endpoint, "pending_wait_handles", None) if endpoint is not None else None
+        if wake_event is not None and callable(pending_handles_fn):
+            timeout = self._wait_timeout(0.05)
+            if timeout <= 0:
+                return
+            wake_handle = wake_event.handle
+            if wake_handle:
+                handles = [wake_handle]
+                handles.extend(pending_handles_fn())
+                timeout_ms = max(1, int(math.ceil(timeout * 1000.0)))
+                wait_handles(handles, timeout_ms)
+                return
+        timeout = self._wait_timeout(0.005)
+        if timeout > 0:
+            self._wake.wait(timeout)
+
     def _run(self):
         next_open = 0
         try:
@@ -409,13 +573,26 @@ class BridgeLink:
                     if self._gap_pending and time.monotonic() >= self._next_gap_retry:
                         self._mark_gap(self._gap_pending, _retry=True)
                     if self._endpoint is None:
-                        if time.monotonic() < next_open:
-                            self._stop.wait(.02)
+                        remaining = next_open - time.monotonic()
+                        if remaining > 0:
+                            wait_time = min(remaining, 0.05)
+                            if self._gap_pending:
+                                wait_time = min(wait_time, max(0.0, self._next_gap_retry - time.monotonic()))
+                            if wait_time > 0:
+                                self._stop.wait(wait_time)
                             continue
                         self._endpoint = self.endpoint_factory(self.name, server=True)
+                        self._attach_write_gate(self._endpoint)
                     for frame in self._endpoint.poll():
                         self._frame(frame)
+                    if self._stop.is_set():
+                        break
+                    # ACKs are cumulative; send only on advance, reconnect, or prior queue-full retry.
+                    if self._has_pending_ack():
+                        self._queue_ack(self.boot_id, self._acked.get(self.boot_id, 0))
                     for _ in range(32):
+                        if self._stop.is_set():
+                            break
                         lane, item = self._next_outgoing()
                         if item is None:
                             break
@@ -424,24 +601,36 @@ class BridgeLink:
                             continue
                         if frame.get("type") == "request":
                             with self._lock:
+                                if self._stop.is_set():
+                                    break
                                 p = self._pending.get(frame["request_id"])
                                 if p is None or p["done"].is_set() or time.monotonic() >= p["deadline"]:
                                     continue
+                        if self._stop.is_set():
+                            break
                         self._endpoint.send(frame)
                         if lane == "high":
                             self._high_send_streak += 1
                         else:
                             self._high_send_streak = 0
-                    # ACKs are cumulative; send only on advance, reconnect, or prior queue-full retry.
-                    acked = self._acked.get(self.boot_id, 0)
-                    if acked and self.session_id and (self._ack_dirty or self._ack_sent.get(self.boot_id, 0) < acked):
-                        self._queue_ack(self.boot_id, acked)
+                    if self._stop.is_set():
+                        break
+                    flush_writes = getattr(self._endpoint, "flush_writes", None)
+                    if callable(flush_writes):
+                        flush_writes()
+                    self._wait_for_activity()
                 except Exception as exc:
                     self._disconnect(exc)
                     next_open = time.monotonic() + .1
-                self._stop.wait(.005)
         finally:
-            if self._endpoint is not None:
-                self._endpoint.close()
-            self.session_id = None
-            self.peer_ready = False
+            try:
+                if self._endpoint is not None:
+                    self._endpoint.close()
+                    self._endpoint = None
+            finally:
+                wake_event = self._wake_event
+                self._wake_event = None
+                if wake_event is not None:
+                    wake_event.close()
+                self.session_id = None
+                self.peer_ready = False
