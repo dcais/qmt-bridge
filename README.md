@@ -72,7 +72,7 @@ CMD 中可使用 `start_ipc_bridge staging` / `start_ipc_bridge prd`。
 显式指定的文件不存在时启动报错；只读取选中的文件，不叠加默认 `.env`。
 进程环境变量仍优先于文件。未指定 `--env-file` 时保持读取 `.env`。
 模板分别使用桥名 `staging` / `prd`、端口 `8888` / `8889` 和独立日志目录，
-账户留空，必须填写。对应 QMT 策略的桥名和账户须与该环境一致。
+账户留空，必须填写。`IPC_ORDER` 的桥名和账户须与该环境一致；`IPC_FEED` 仅需桥名一致，不校验账户。
 真实 `.env.*` 文件已忽略，不提交凭据；仅提交 `.example` 模板。
 
 
@@ -89,8 +89,9 @@ QMT 策略兼容 Python 3.6，QMT 源模块在 `service/ipc_bridge/qmt_runtime`�
 不写日志文件。QMT 只做非阻塞 IPC、定时调度、原生调用和回报快照，诊断打印 console。
 外部 Python 环境负责持久受理、幂等、执行权、恢复、对账、HTTP 和 UTF-8 文件日志。
 
-Feed 和 ORDER 的 QMT 参数 `bridge_id` 与外部 `QMT_BRIDGE_ID` 一致，`account_id`
-与 `QMT_BRIDGE_ACCOUNT_ID` 一致。默认桥名 `default`、账户 `66027616`。
+Feed 和 ORDER 的 QMT 参数 `bridge_id` 均须与外部 `QMT_BRIDGE_ID` 一致（默认 `default`）；
+仅 `IPC_ORDER` 需要配置并严格校验 `account_id`（与 `QMT_BRIDGE_ACCOUNT_ID` 一致，默认 `66027616`），
+`IPC_FEED` 不要求也不校验 `account_id`（可独立部署于第二个纯行情 QMT 进程）。
 `schedule_interval_ms` 默认 10，`schedule_budget_ms` 默认 50；参数变化需停止并重启策略。
 两个角色默认管道名分别为 `\\.\pipe\qmt-bridge.default.feed` 和
 `\\.\pipe\qmt-bridge.default.order`。

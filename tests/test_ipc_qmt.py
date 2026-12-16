@@ -147,6 +147,54 @@ class QmtRuntimeTests(unittest.TestCase):
         self.assertEqual(['feed.batch'], calls)
         self.assertEqual({'batch'}, self.runtime.pending_ids)
 
+    def test_feed_runtime_welcome_ignores_account_id_and_checks_identity(self):
+        for welcome_extra in ({}, {'account_id': None}, {'account_id': ''}, {'account_id': 'other-acc'}):
+            rt = QmtRuntime('feed', 'mkt', None, 'pipe', lambda m, p: None,
+                            endpoint_factory=Endpoint, clock=lambda: self.now[0])
+            rt.tick()
+            hello = rt.endpoint.sent[0]
+            self.assertEqual(hello['type'], 'hello')
+            self.assertEqual(hello['role'], 'feed')
+            self.assertEqual(hello['bridge_id'], 'mkt')
+            self.assertNotIn('account_id', hello)
+            rt.endpoint.frames.append(dict(type='welcome', protocol=1, role='feed',
+                                           bridge_id='mkt', session_id='s1', **welcome_extra))
+            rt.tick()
+            self.assertEqual(rt.session_id, 's1')
+
+        for bad_welcome in (
+            dict(type='welcome', protocol=2, role='feed', bridge_id='mkt', session_id='s1'),
+            dict(type='welcome', protocol=1, role='order', bridge_id='mkt', session_id='s1'),
+            dict(type='welcome', protocol=1, role='feed', bridge_id='wrong', session_id='s1'),
+            dict(type='welcome', protocol=1, role='feed', bridge_id='mkt', session_id=''),
+        ):
+            rt = QmtRuntime('feed', 'mkt', None, 'pipe', lambda m, p: None,
+                            endpoint_factory=Endpoint, clock=lambda: self.now[0])
+            rt.tick()
+            rt.endpoint.frames.append(bad_welcome)
+            rt.tick()
+            self.assertIsNone(rt.session_id)
+
+    def test_order_runtime_requires_account_id_and_strictly_validates_welcome(self):
+        for bad_account in (None, '', '   ', 12345):
+            with self.assertRaises(ValueError):
+                QmtRuntime('order', 'test', bad_account, 'pipe', lambda m, p: None,
+                           endpoint_factory=Endpoint)
+
+        for bad_welcome in (
+            dict(type='welcome', protocol=1, role='order', bridge_id='test', session_id='s1'),
+            dict(type='welcome', protocol=1, role='order', bridge_id='test', account_id=None, session_id='s1'),
+            dict(type='welcome', protocol=1, role='order', bridge_id='test', account_id='', session_id='s1'),
+            dict(type='welcome', protocol=1, role='order', bridge_id='test', account_id='999', session_id='s1'),
+        ):
+            rt = QmtRuntime('order', 'test', '123', 'pipe', lambda m, p: None,
+                            endpoint_factory=Endpoint, clock=lambda: self.now[0])
+            rt.tick()
+            self.assertEqual(rt.endpoint.sent[0]['account_id'], '123')
+            rt.endpoint.frames.append(bad_welcome)
+            rt.tick()
+            self.assertIsNone(rt.session_id)
+
 
 class EntryTests(unittest.TestCase):
     def test_console_metadata_excludes_payload_and_bounds_strings(self):
@@ -163,6 +211,7 @@ class EntryTests(unittest.TestCase):
         self.assertEqual(1.235, record['elapsed_ms'])
 
     def test_panel_parameter_normalization(self):
+        from service.ipc_bridge.qmt_runtime import entrypoint
         from service.ipc_bridge.qmt_runtime.entrypoint import _account_id, _positive_integer, start
         self.assertEqual('66027616', _account_id(66027616.0))
         self.assertEqual('00003', _account_id(' 00003 '))
@@ -172,11 +221,39 @@ class EntryTests(unittest.TestCase):
                 _account_id(value)
             with self.assertRaises(ValueError):
                 _positive_integer(value, 'interval')
+        with self.assertRaises(ValueError):
+            start(Mock(), {'account_id': '', 'bridge_id': 'ok'}, 'order', None)
+        with self.assertRaises(ValueError):
+            start(Mock(), {'account_id': None, 'bridge_id': 'ok'}, 'order', None)
         for role in ('feed', 'order'):
             with self.assertRaises(ValueError):
-                start(Mock(), {'account_id': '', 'bridge_id': 'ok'}, role, None)
-            with self.assertRaises(ValueError):
                 start(Mock(), {'account_id': '1', 'bridge_id': 'bad.name'}, role, None)
+
+        # Feed role does not require or validate account_id, never calls set_account, and omits account from startup log.
+        from types import SimpleNamespace
+        for apis in (
+            {'bridge_id': 'mkt'},
+            {'bridge_id': 'mkt', 'account_id': ''},
+            {'bridge_id': 'mkt', 'account_id': None},
+            {'bridge_id': 'mkt', 'account_id': False},
+            {'bridge_id': 'mkt', 'account_id': '99999999'},
+        ):
+            ctx = SimpleNamespace(
+                set_account=Mock(),
+                schedule_run=Mock(return_value='timer'),
+                cancel_schedule_run=Mock(),
+            )
+            out = io.StringIO()
+            try:
+                with redirect_stdout(out):
+                    start(ctx, apis, 'feed', lambda *args: (lambda m, p: None, None))
+                ctx.set_account.assert_not_called()
+                self.assertIsNone(entrypoint._RUNTIME.account_id)
+                self.assertIn('IPC_FEED started role=FEED bridge=mkt', out.getvalue())
+                self.assertNotIn('account=', out.getvalue())
+                self.assertNotIn('99999999', out.getvalue())
+            finally:
+                entrypoint.stop(ctx)
 
     def test_business_deadlines_at_submit_boundary(self):
         from service.ipc_bridge.qmt_runtime.order.entrypoint import _submit_document

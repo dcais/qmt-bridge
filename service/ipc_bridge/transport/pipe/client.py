@@ -9,6 +9,9 @@ import uuid
 from service.ipc_bridge.ipc_protocol.winpipe import PipeEndpoint, PipeWakeEvent, wait_handles
 
 
+MAX_FEED_ECHO_ACCOUNT_ID_LEN = 128
+
+
 class RemoteError(Exception):
     def __init__(self, status, code, message):
         super().__init__(message)
@@ -16,16 +19,21 @@ class RemoteError(Exception):
 
 
 class BridgeLink:
-    def __init__(self, name, role, bridge_id, account_id, *, endpoint_factory=PipeEndpoint,
+    def __init__(self, name, role, bridge_id, account_id=None, *, endpoint_factory=PipeEndpoint,
                  logger=None, heartbeat_timeout=2.0,
                  max_pending=128, low_priority_max_pending=None, metrics=None):
+        if role not in ("feed", "order"):
+            raise ValueError("role must be 'feed' or 'order'")
+        if role == "order" and (not isinstance(account_id, str) or not account_id.strip()):
+            raise ValueError("account_id must be a nonempty string for order role")
         if type(max_pending) is not int or max_pending < 1:
             raise ValueError("max_pending must be a positive integer")
         if low_priority_max_pending is not None:
             if type(low_priority_max_pending) is not int or not (1 <= low_priority_max_pending < max_pending):
                 raise ValueError("low_priority_max_pending must satisfy 1 <= low_priority_max_pending < max_pending")
         self.name, self.role = name, role
-        self.bridge_id, self.account_id = bridge_id, account_id
+        self.bridge_id = bridge_id
+        self.account_id = None if role == "feed" else account_id
         self.endpoint_factory = endpoint_factory
         self.logger = logger or (lambda *args, **kwargs: None)
         self.metrics = metrics
@@ -369,9 +377,27 @@ class BridgeLink:
     def _frame(self, frame):
         kind = frame.get("type")
         if kind == "hello":
+            if self.role == "feed":
+                account_ok = True
+                peer_account = frame.get("account_id")
+                welcome_account = (
+                    peer_account
+                    if isinstance(peer_account, str) and len(peer_account) <= MAX_FEED_ECHO_ACCOUNT_ID_LEN
+                    else None
+                )
+            else:
+                peer_account = frame.get("account_id")
+                account_ok = (
+                    isinstance(self.account_id, str)
+                    and bool(self.account_id.strip())
+                    and isinstance(peer_account, str)
+                    and bool(peer_account.strip())
+                    and peer_account == self.account_id
+                )
+                welcome_account = self.account_id
             if (self.session_id is not None or frame.get("protocol") != 1
                     or frame.get("role") != self.role or frame.get("bridge_id") != self.bridge_id
-                    or frame.get("account_id") != self.account_id
+                    or not account_ok
                     or not isinstance(frame.get("boot_id"), str) or not frame["boot_id"]):
                 raise RemoteError(503, "IPC_IDENTITY_MISMATCH", "IPC peer identity mismatch")
             if self._ever_connected:
@@ -392,7 +418,7 @@ class BridgeLink:
             self.session_id = uuid.uuid4().hex
             self.capabilities = frame.get("capabilities", {})
             self._endpoint.send(dict(type="welcome", protocol=1, role=self.role,
-                bridge_id=self.bridge_id, account_id=self.account_id,
+                bridge_id=self.bridge_id, account_id=welcome_account,
                 bridge_instance_id=self.instance_id, session_id=self.session_id))
             return
         if (not self.session_id or frame.get("session_id") != self.session_id

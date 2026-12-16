@@ -1,6 +1,6 @@
 # IPC Bridge 接口与部署说明
 
-更新日期：2026-12-12。
+更新日期：2026-12-16。
 
 `ipc_bridge` 是外部 Python FastAPI 服务，统一接收 Feed 和 Order HTTP 请求。
 QMT 原生方法在 QMT 内的 `IPC_FEED`、`IPC_ORDER` 策略执行；数据库、订单状态、
@@ -38,7 +38,7 @@ QMT 原生方法在 QMT 内的 `IPC_FEED`、`IPC_ORDER` 策略执行；数据库
 | `QMT_BRIDGE_HOST` | 默认 `127.0.0.1`；`0.0.0.0` 监听所有本机 IPv4 网卡 |
 | `QMT_BRIDGE_PORT` | HTTP 端口，默认 `8888`；下方示例使用 staging 的 `7777` |
 | `QMT_BRIDGE_ID` | 桥名，用于确定管道名称，默认 `default` |
-| `QMT_BRIDGE_ACCOUNT_ID` | 策略绑定账户，建议字符串形式保留前导零 |
+| `QMT_BRIDGE_ACCOUNT_ID` | `IPC_ORDER` 交易通道绑定账户，建议字符串形式保留前导零；`IPC_FEED` 行情通道不校验此账户 |
 | `QMT_BRIDGE_TOKEN` | **必填**；HTTP Bearer 认证令牌，至少 32 个可打印 ASCII 字符且不含空白字符 |
 | `QMT_BRIDGE_METRICS_TOKEN` | 可选；专用于 `GET /metrics` 的只读 Bearer 令牌（非空时同样要求 ≥32 个可打印 ASCII 字符且不含空白字符）。配置后 `GET /metrics` 同时接受该只读令牌与主 `QMT_BRIDGE_TOKEN`，但任何其他业务接口或非 `GET` 请求使用 `QMT_BRIDGE_METRICS_TOKEN` 均严格返回 `401` |
 | `QMT_BRIDGE_PG_HOST/PORT/DATABASE/USER/PASSWORD` | 外部 PostgreSQL 配置，固定 schema 为 `qmt_order` |
@@ -77,7 +77,9 @@ python -c "import secrets; print(secrets.token_urlsafe(32))"
 4. 重启对应 `ipc_bridge` 进程使新令牌生效（重启后旧令牌立即返回 `401`）。
 
 启动顺序：外部 bridge → QMT 的 IPC_FEED 与 IPC_ORDER → 检查 `/health` → 客户端。
-两个 QMT 策略的 `bridge_id`、`account_id` 必须与选定环境一致，可在 QMT 参数设置中填写。
+- `IPC_ORDER` 的 `bridge_id` 与 `account_id` 必须与选定环境（`QMT_BRIDGE_ID`、`QMT_BRIDGE_ACCOUNT_ID`）严格一致，可在 QMT 参数设置中填写；所有交易命令以及资金/持仓查询（`account`、`positions`、`account_evidence_v1`、`positions_evidence_v1`）均严格通过 `IPC_ORDER` 通道执行，绝不走 `IPC_FEED`。
+- `IPC_FEED` 仅需 `bridge_id` 与选定环境（`QMT_BRIDGE_ID`）一致，**不要求也不校验 `account_id`**（参数面板可留空、省略或填写任意值，且不调用 `set_account`）。可将 `IPC_FEED` 独立部署在同一台 Windows 宿主机的第二个纯行情 QMT 进程中，与主交易 QMT 进程（`IPC_ORDER`）物理隔离，避免慢行情阻塞交易线程；独立行情 QMT、主交易 QMT 与外部 `ipc_bridge` 必须运行在同一台 Windows 的**同一登录用户会话**下（受本地命名管道同用户 SID DACL 与会话边界约束）。
+- 平滑升级兼容：新版外部 Bridge 的 `feed` 通道对已运行的旧版 `ipc_feed.py` 保持握手向后兼容（先升级外部 Bridge，再按需更新或迁移 `IPC_FEED` 到独立行情 QMT）。
 策略参数修改后停止并重新运行。切换方案前停止同一账户原有的订单执行器。
 
 ## 2. HTTP 约定

@@ -4,7 +4,7 @@ from ..executor import DeferredResult
 from .api import bind_feed_apis, BATCH_METHODS, BatchJob, process_batch_request, dispatch_request
 
 
-def create_feed_executor(context, apis, account_id, request_context):
+def create_feed_executor(context, apis, account_id=None, request_context=None):
     bind_feed_apis(apis)
     def execute(method, params):
         request = {'method': method, 'params': params}

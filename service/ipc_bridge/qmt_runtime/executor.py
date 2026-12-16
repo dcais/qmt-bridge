@@ -40,7 +40,12 @@ class QmtRuntime(object):
                  endpoint_factory=PipeEndpoint, clock=time.monotonic,
                  event_limit=4096, request_limit=100000, budget_ms=50,
                  seen_grace_seconds=60.0):
-        self.role, self.bridge_id, self.account_id = role, bridge_id, account_id
+        if role not in ('feed', 'order'):
+            raise ValueError('invalid role')
+        if role == 'order' and (not isinstance(account_id, str) or not account_id.strip()):
+            raise ValueError('account_id must be nonempty string for order role')
+        self.role, self.bridge_id = role, bridge_id
+        self.account_id = None if role == 'feed' else account_id
         self.pipe_name, self.execute = pipe_name, execute
         self.endpoint_factory, self.clock = endpoint_factory, clock
         self.event_limit, self.request_limit = event_limit, request_limit
@@ -215,10 +220,16 @@ class QmtRuntime(object):
     def _frame(self, frame):
         kind = frame.get('type')
         if kind == 'welcome':
+            account_ok = True
+            if self.role != 'feed':
+                peer_account = frame.get('account_id')
+                account_ok = (isinstance(self.account_id, str) and bool(self.account_id.strip()) and
+                              isinstance(peer_account, str) and bool(peer_account.strip()) and
+                              peer_account == self.account_id)
             if (frame.get('protocol') != 1 or frame.get('role') != self.role or
                     frame.get('bridge_id') != self.bridge_id or
-                    frame.get('account_id') != self.account_id or
-                    not isinstance(frame.get('session_id'), str)):
+                    not account_ok or
+                    not isinstance(frame.get('session_id'), str) or not frame.get('session_id')):
                 raise RuntimeError('INVALID_WELCOME')
             if self.session_id is not None:
                 raise RuntimeError('DUPLICATE_WELCOME')
@@ -273,9 +284,11 @@ class QmtRuntime(object):
         if self.closed or not self.endpoint.connected:
             return
         if not self.hello_sent:
-            self._send({'type': 'hello', 'protocol': 1, 'role': self.role,
-                        'bridge_id': self.bridge_id, 'account_id': self.account_id,
-                        'capabilities': self.capabilities})
+            hello = {'type': 'hello', 'protocol': 1, 'role': self.role,
+                     'bridge_id': self.bridge_id, 'capabilities': self.capabilities}
+            if self.role != 'feed':
+                hello['account_id'] = self.account_id
+            self._send(hello)
             self.hello_sent = True
         if len(self.inbox) + len(frames) > 4096:
             raise RuntimeError('INBOX_OVERFLOW')

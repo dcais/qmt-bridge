@@ -38,10 +38,15 @@ def start(context, apis, role, executor_factory):
     global _RUNTIME, _TIMER, _ADAPTER
     if _RUNTIME is not None:
         raise RuntimeError('IPC strategy already running')
+    if role not in ('feed', 'order'):
+        raise ValueError('invalid role')
     bridge_id = _setting(apis, context, 'bridge_id', 'default')
     if not isinstance(bridge_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', bridge_id):
         raise ValueError('invalid bridge_id')
-    account_id = _account_id(_setting(apis, context, 'account_id', '66027616'))
+    if role == 'order':
+        account_id = _account_id(_setting(apis, context, 'account_id', '66027616'))
+    else:
+        account_id = None
     pipe_name = str(_setting(apis, context, 'pipe_name',
                             '\\\\.\\pipe\\qmt-bridge.{0}.{1}'.format(bridge_id, role)))
     interval = _positive_integer(_setting(apis, context, 'schedule_interval_ms', 10), 'schedule_interval_ms')
@@ -61,7 +66,10 @@ def start(context, apis, role, executor_factory):
         _RUNTIME.close()
         _RUNTIME = None
         raise
-    print('IPC_{0} started bridge={1} account={2}'.format(role.upper(), bridge_id, account_id))
+    if role == 'order':
+        print('IPC_ORDER started bridge={0} account={1}'.format(bridge_id, account_id))
+    else:
+        print('IPC_FEED started role=FEED bridge={0}'.format(bridge_id))
 
 
 def process_ipc_requests(ContextInfo):

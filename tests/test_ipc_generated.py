@@ -90,6 +90,36 @@ def test_generated_feed_batch_advances_one_stock_per_schedule_tick():
     namespace['stop'](context)
 
 
+@pytest.mark.parametrize('panel_account', ['__OMIT__', '', None, '99999999'])
+def test_generated_feed_starts_and_handshakes_without_account_id(panel_account, capsys):
+    namespace, context = strategy('feed')
+    if panel_account == '__OMIT__':
+        namespace.pop('account_id', None)
+    else:
+        namespace['account_id'] = panel_account
+    sector = Mock(return_value=[['行业'], []])
+    namespace['get_sector_list'] = sector
+    namespace['init'](context)
+    out = capsys.readouterr().out
+    assert 'IPC_FEED started role=FEED bridge=test' in out
+    assert 'account=' not in out
+    context.set_account.assert_not_called()
+    namespace['process_ipc_requests'](context)
+    runtime = namespace['_RUNTIME']
+    endpoint = runtime.endpoint
+    assert runtime.account_id is None
+    assert endpoint.sent[0]['type'] == 'hello'
+    assert 'account_id' not in endpoint.sent[0]
+    endpoint.frames.append(dict(type='welcome', protocol=1, role='feed',
+                                bridge_id='test', account_id=None, session_id='session'))
+    namespace['process_ipc_requests'](context)
+    assert runtime.session_id == 'session'
+    enqueue(endpoint, 'get_sector_list', {})
+    namespace['process_ipc_requests'](context)
+    assert result(endpoint)['payload'] == [['行业'], []]
+    namespace['stop'](context)
+
+
 def test_generated_order_calls_native_and_snapshots_callbacks_on_schedule():
     namespace, context = strategy('order')
     native = Mock(return_value=0)

@@ -41,7 +41,7 @@ class BridgeHost:
         self.logger = AsyncOrderLogger(config.log_directory)
         self.metrics = BridgeMetrics(host=self)
         self.feed_link = BridgeLink(config.pipe_name("feed"), "feed", config.bridge_id,
-                                    config.account_id, logger=self.log,
+                                    None, logger=self.log,
                                     low_priority_max_pending=None,
                                     metrics=self.metrics)
         self.order_link = BridgeLink(config.pipe_name("order"), "order", config.bridge_id,
