@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
 """真实 PostgreSQL 隔离 schema 验证；未配置数据库时明确跳过。Last modified: 2026-09-28。"""
+import copy
+import json
 import os
 import datetime as dt
 import sys
@@ -10,8 +12,9 @@ from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from service.ipc_bridge.ipc_protocol.order_common import OrderError, iso_datetime, json_text, new_order_document, new_record_metadata, parse_timestamp, utc_now
+from service.ipc_bridge.ipc_protocol.order_common import OrderError, iso_datetime, json_text, new_order_document, new_record_metadata, parse_timestamp, public_order, utc_now
 from service.ipc_bridge.order.repository import PostgresRepository
+from service.ipc_bridge.order.state import recompute_order
 from tools.order_schema import initialize_schema
 
 
@@ -146,6 +149,263 @@ class RepositoryConfigurationTests(unittest.TestCase):
             repo.check_executor()
         self.assertEqual(caught.exception.code, "EXECUTOR_LOCK_LOST")
         self.assertTrue(repo.repo_executor_lost)
+
+
+class _InMemoryOrdersCursor:
+    """Minimal stateful cursor executing real PostgresRepository.repo_save/reconcile paths offline."""
+
+    def __init__(self, initial_doc):
+        self.doc = copy.deepcopy(initial_doc)
+        self.columns = {
+            "reconcile_pending": bool(initial_doc.get("reconcile_pending", False)),
+            "reconcile_priority": bool(initial_doc.get("reconcile_priority", False)),
+            "reconcile_due_at": initial_doc.get("reconcile_due_at"),
+            "last_reconcile_attempt_at": initial_doc.get("last_reconcile_attempt_at"),
+            "last_reconciled_at": initial_doc.get("last_reconciled_at"),
+            "fact_version": int(initial_doc.get("fact_version", 0)),
+        }
+        self.event_seq = 0
+        self.events = []
+        self.child_writes = []
+        self._rows = []
+
+    def execute(self, sql, params=()):
+        self._rows = []
+        if ".account_runtime" in sql and "FOR UPDATE" in sql:
+            self._rows = [(self.event_seq,)]
+        elif "UPDATE " in sql and ".account_runtime SET event_seq=event_seq+1" in sql:
+            self.event_seq += 1
+            self._rows = [(self.event_seq, "FULL", "stream-1")]
+        elif "SELECT order_id,document,last_reconcile_attempt_at,reconcile_priority FROM" in sql:
+            self._rows = [(
+                self.doc["order_id"],
+                copy.deepcopy(self.doc),
+                self.columns["last_reconcile_attempt_at"],
+                self.columns["reconcile_priority"],
+            )]
+        elif "SELECT order_id,document FROM" in sql:
+            self._rows = [(self.doc["order_id"], copy.deepcopy(self.doc))]
+        elif "SELECT document,created_at FROM" in sql:
+            self._rows = [(copy.deepcopy(self.doc), self.doc["created_at"])]
+        elif "SELECT document FROM" in sql:
+            self._rows = [(copy.deepcopy(self.doc),)]
+        elif "INSERT INTO " in sql and ".orders(" in sql:
+            # Params order: account_type, account_id, order_id, client_order_id, request_hash,
+            # remark, active, document, submission_status, cancel_ready, reconcile_pending,
+            # reconcile_priority, reconcile_due_at, last_reconcile_attempt_at, last_reconciled_at,
+            # fact_version, created_at
+            self.doc = json.loads(params[7])
+            self.columns = {
+                "reconcile_pending": params[10],
+                "reconcile_priority": params[11],
+                "reconcile_due_at": params[12],
+                "last_reconcile_attempt_at": params[13],
+                "last_reconciled_at": params[14],
+                "fact_version": params[15],
+            }
+        elif "INSERT INTO " in sql and ".order_events(" in sql:
+            self.events.append({
+                "event_seq": params[2],
+                "order_id": params[3],
+                "event_type": params[4],
+                "occurred_at": params[5],
+                "document": json.loads(params[6]),
+            })
+        elif "INSERT INTO " in sql:
+            self.child_writes.append((sql, params))
+
+    def fetchone(self):
+        return self._rows.pop(0) if self._rows else None
+
+    def fetchall(self):
+        rows, self._rows = self._rows, []
+        return rows
+
+    def close(self):
+        pass
+
+
+class VersionlessSaveImmutabilityTests(unittest.TestCase):
+    def _sample_order(self):
+        doc = new_order_document({
+            "client_order_id": "cid-immut",
+            "account_id": "66027616",
+            "order_type": "SINGLE",
+            "symbol": "513310.SH",
+            "side": "SELL",
+            "quantity": 10900,
+            "execution": {"type": "DIRECT"},
+        })
+        qmt_order = dict(
+            new_record_metadata("2026-12-17T05:19:17+00:00"),
+            item_id="single",
+            qmt_order_id="qmt-9964",
+            trading_day="20261217",
+            market="SH",
+            symbol="513310.SH",
+            side="SELL",
+            quantity=10900,
+            filled_quantity=0,
+            open_quantity=10900,
+            cancelled_quantity=0,
+            status="SUBMITTED",
+            terminal=False,
+        )
+        doc.update(
+            account_type="STOCK",
+            version=3,
+            created_at="2026-12-17T05:19:17+00:00",
+            updated_at="2026-12-17T05:19:17+00:00",
+            submission_status="CONFIRMED",
+            execution_status="SUBMITTED",
+            open_quantity=10900,
+            qmt_orders=[qmt_order],
+            sync_status="INCOMPLETE",
+            reconciliation_complete=False,
+            reconcile_pending=True,
+            reconcile_requested=True,
+            reconcile_priority=True,
+            reconcile_due_at="1970-01-01T00:00:00Z",
+            last_reconcile_attempt_at=None,
+            last_reconciled_at=None,
+            fact_version=1,
+        )
+        doc["items"][0]["created_at"] = "2026-12-17T05:19:17+00:00"
+        recompute_order(doc)
+        doc["reconcile_priority"] = True
+        doc["reconcile_due_at"] = "1970-01-01T00:00:00Z"
+        return doc
+
+    def _repo_with_cursor(self, doc):
+        cur = _InMemoryOrdersCursor(doc)
+        repo = PostgresRepository({}, "66027616")
+        repo.repo_run = lambda cb, mutation=False: cb(cur)
+        return repo, cur
+
+    def test_begin_reconcile_batch_preserves_version_and_updated_at_while_updating_schedule_columns(self):
+        initial = self._sample_order()
+        repo, cur = self._repo_with_cursor(initial)
+        later = dt.datetime(2026, 12, 17, 5, 19, 47, tzinfo=dt.timezone.utc)
+
+        with patch("service.ipc_bridge.order.repository.utc_now", return_value=later), \
+             patch("service.ipc_bridge.order.repository.iso_datetime",
+                   side_effect=lambda value=None: iso_datetime(value or later)):
+            batch = repo.begin_reconcile_batch(limit=10, round_id="round-30s", interval_seconds=30)
+
+        self.assertEqual(len(batch["orders"]), 1)
+        returned = batch["orders"][0]
+        self.assertEqual(returned["version"], 3)
+        self.assertEqual(returned["updated_at"], "2026-12-17T05:19:17+00:00")
+        self.assertEqual(cur.doc["version"], 3)
+        self.assertEqual(cur.doc["updated_at"], "2026-12-17T05:19:17+00:00")
+        self.assertEqual(public_order(cur.doc)["version"], 3)
+        self.assertEqual(public_order(cur.doc)["updated_at"], "2026-12-17T05:19:17+00:00")
+
+        # Database scheduling columns and internal checkpoint metadata advance as expected.
+        self.assertTrue(cur.columns["reconcile_pending"])
+        self.assertFalse(cur.columns["reconcile_priority"])
+        self.assertEqual(cur.columns["last_reconcile_attempt_at"], "2026-12-17T05:19:47+00:00")
+        self.assertEqual(cur.columns["reconcile_due_at"], "2026-12-17T05:20:17+00:00")
+        self.assertEqual(cur.doc["last_reconcile_round"], "round-30s")
+        self.assertEqual(cur.events, [])
+        self.assertEqual(cur.child_writes, [])
+
+    def test_noop_finish_reconcile_and_duplicate_gap_preserve_version_and_updated_at(self):
+        initial = self._sample_order()
+        initial["reconcile_history_gap_count"] = 1
+        repo, cur = self._repo_with_cursor(initial)
+        later = dt.datetime(2026, 12, 17, 5, 20, 17, tzinfo=dt.timezone.utc)
+
+        with patch("service.ipc_bridge.order.repository.utc_now", return_value=later), \
+             patch("service.ipc_bridge.order.repository.iso_datetime",
+                   side_effect=lambda value=None: iso_datetime(value or later)):
+            ok = repo.finish_reconcile(
+                initial["order_id"],
+                expected_fact_version=1,
+                complete=False,
+                interval_seconds=60,
+                history_gap=True,
+            )
+            self.assertTrue(ok)
+            self.assertEqual(cur.doc["version"], 3)
+            self.assertEqual(cur.doc["updated_at"], "2026-12-17T05:19:17+00:00")
+            self.assertEqual(cur.doc["reconcile_history_gap_count"], 2)
+            self.assertEqual(cur.columns["reconcile_due_at"], "2026-12-17T05:21:17+00:00")
+            self.assertFalse(cur.columns["reconcile_priority"])
+
+            gap = repo.mark_reconcile_gap("2026-12-17T05:20:17+00:00")
+            self.assertEqual(gap["marked"], 0)
+            self.assertEqual(cur.doc["version"], 3)
+            self.assertEqual(cur.doc["updated_at"], "2026-12-17T05:19:17+00:00")
+            self.assertEqual(cur.doc["last_reconcile_gap_since"], "2026-12-17T05:20:17+00:00")
+            self.assertEqual(cur.events, [])
+            self.assertEqual(cur.child_writes, [])
+
+    def test_versionless_repo_save_rejects_business_or_metadata_mutations_and_backfills_missing_updated_at(self):
+        initial = self._sample_order()
+        repo, cur = self._repo_with_cursor(initial)
+
+        # fresh=True with bump_version=False is rejected.
+        with self.assertRaises(OrderError) as caught:
+            repo.repo_save(cur, copy.deepcopy(initial), None, fresh=True, child_fields=(), bump_version=False)
+        self.assertEqual(caught.exception.code, "PERSISTENCE_INCONSISTENT")
+
+        # Mutating updated_at on bump_version=False is rejected.
+        mutated_time = copy.deepcopy(initial)
+        mutated_time["updated_at"] = "2026-12-17T05:25:00+00:00"
+        with self.assertRaises(OrderError) as caught:
+            repo.repo_save(cur, mutated_time, None, child_fields=(), bump_version=False)
+        self.assertEqual(caught.exception.code, "PERSISTENCE_INCONSISTENT")
+
+        # Mutating version on bump_version=False is rejected.
+        mutated_ver = copy.deepcopy(initial)
+        mutated_ver["version"] = 4
+        with self.assertRaises(OrderError) as caught:
+            repo.repo_save(cur, mutated_ver, None, child_fields=(), bump_version=False)
+        self.assertEqual(caught.exception.code, "PERSISTENCE_INCONSISTENT")
+
+        # Mutating observable business field on bump_version=False is rejected.
+        mutated_biz = copy.deepcopy(initial)
+        mutated_biz["execution_status"] = "FILLED"
+        with self.assertRaises(OrderError) as caught:
+            repo.repo_save(cur, mutated_biz, None, child_fields=(), bump_version=False)
+        self.assertEqual(caught.exception.code, "PERSISTENCE_INCONSISTENT")
+
+        # Legacy doc missing updated_at gets backfilled cleanly even on bump_version=False.
+        legacy = self._sample_order()
+        legacy.pop("updated_at")
+        legacy_repo, legacy_cur = self._repo_with_cursor(legacy)
+        later = dt.datetime(2026, 12, 17, 5, 30, 0, tzinfo=dt.timezone.utc)
+        with patch("service.ipc_bridge.order.repository.iso_datetime",
+                   side_effect=lambda value=None: iso_datetime(value or later)):
+            saved = legacy_repo.repo_save(legacy_cur, copy.deepcopy(legacy), None, child_fields=(), bump_version=False)
+        self.assertEqual(saved["version"], 3)
+        self.assertEqual(saved["updated_at"], "2026-12-17T05:30:00+00:00")
+
+    def test_versioned_repo_save_advances_version_and_updated_at_together(self):
+        initial = self._sample_order()
+        repo, cur = self._repo_with_cursor(initial)
+        later = dt.datetime(2026, 12, 17, 5, 22, 0, tzinfo=dt.timezone.utc)
+
+        with patch("service.ipc_bridge.order.repository.utc_now", return_value=later), \
+             patch("service.ipc_bridge.order.repository.iso_datetime",
+                   side_effect=lambda value=None: iso_datetime(value or later)):
+            ok = repo.finish_reconcile(
+                initial["order_id"],
+                expected_fact_version=1,
+                complete=True,
+                stamp="2026-12-17T05:22:00+00:00",
+                interval_seconds=30,
+            )
+
+        self.assertTrue(ok)
+        self.assertEqual(cur.doc["version"], 4)
+        self.assertEqual(cur.doc["updated_at"], "2026-12-17T05:22:00+00:00")
+        self.assertEqual(cur.doc["sync_status"], "COMPLETE")
+        self.assertEqual(len(cur.events), 1)
+        self.assertEqual(cur.events[0]["event_type"], "RECONCILE_STATE_CHANGED")
+        self.assertEqual(cur.events[0]["occurred_at"], cur.doc["updated_at"])
+        self.assertEqual(cur.events[0]["document"]["version"], 4)
 
 
 @unittest.skipUnless(os.environ.get("ORDER_TEST_PGHOST"), "ORDER_TEST_PGHOST unset: real PostgreSQL integration skipped")
@@ -663,6 +923,7 @@ class PostgresRepositoryTests(unittest.TestCase):
         sequence, child_rows = self.repo.repo_run(snapshot)
         event_count = len(self.repo.events()["events"])
         self.assertEqual(initial["sync_status"], "INCOMPLETE")
+        after_round_one = None
         for round_id in ("checkpoint-one", "checkpoint-two"):
             if round_id == "checkpoint-two":
                 # 推进候选查询的时间，避免测试依赖墙钟等待。
@@ -673,16 +934,25 @@ class PostgresRepositoryTests(unittest.TestCase):
             with clock:
                 batch = self.repo.begin_reconcile_batch(limit=1, round_id=round_id, interval_seconds=1)
                 self.assertEqual(len(batch["orders"]), 1)
+                if round_id == "checkpoint-one":
+                    self.assertEqual(batch["orders"][0]["version"], initial["version"])
+                    self.assertEqual(batch["orders"][0]["updated_at"], initial["updated_at"])
+                else:
+                    self.assertEqual(batch["orders"][0]["version"], after_round_one["version"])
+                    self.assertEqual(batch["orders"][0]["updated_at"], after_round_one["updated_at"])
                 self.assertTrue(self.repo.finish_reconcile(doc["order_id"], current["fact_version"], False,
                                                            interval_seconds=1))
             stored = self.repo.get_by_id(doc["order_id"])
+            if round_id == "checkpoint-one":
+                after_round_one = stored
             self.assertEqual(stored["last_reconcile_round"], round_id)
             self.assertIsNotNone(stored["last_reconcile_attempt_at"])
             self.assertIsNotNone(stored["reconcile_due_at"])
             self.assertEqual(stored["fact_version"], current["fact_version"])
             self.assertEqual(self.repo.repo_run(snapshot), (sequence, child_rows))
             self.assertEqual(len(self.repo.events()["events"]), event_count)
-        self.assertEqual(stored["version"], initial["version"] + 4)
+        self.assertEqual(stored["version"], after_round_one["version"])
+        self.assertEqual(stored["updated_at"], after_round_one["updated_at"])
 
     def test_reconcile_completion_emits_final_state_snapshot_and_stale_round_does_not_write(self):
         doc = self.order("reconcile-final-state")

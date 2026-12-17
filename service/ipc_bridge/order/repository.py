@@ -32,6 +32,11 @@ repo_RECONCILE_CHECKPOINT_FIELDS = frozenset((
     "version", "updated_at", "last_reconcile_round", "reconcile_round_fact_version",
     "last_reconcile_attempt_at", "last_reconciled_at", "reconcile_due_at",
     "reconcile_priority", "reconcile_requested", "reconcile_history_gap_count"))
+repo_VERSIONLESS_MUTABLE_FIELDS = frozenset((
+    "last_reconcile_round", "reconcile_round_fact_version",
+    "last_reconcile_attempt_at", "reconcile_due_at",
+    "reconcile_priority", "reconcile_history_gap_count",
+    "last_reconcile_gap_since"))
 
 
 def repo_reconcile_state(doc):
@@ -452,8 +457,11 @@ class PostgresRepository(object):
         selected = set(repo_CHILD_TABLES.values()) if not explicit_children else set(child_fields)
         if not selected.issubset(set(repo_CHILD_TABLES.values())):
             raise repo_inconsistent("unknown child collection")
-        if not bump_version and (event_type is not None or selected):
-            raise repo_inconsistent("versionless save cannot mutate events or child records")
+        if not bump_version:
+            if fresh:
+                raise repo_inconsistent("new order requires versioned save")
+            if event_type is not None or selected:
+                raise repo_inconsistent("versionless save cannot mutate events or child records")
         cur.execute("SELECT document,created_at FROM " + self.repo_s + ".orders "
                     "WHERE account_type=%s AND account_id=%s AND order_id=%s FOR UPDATE",
                     self.repo_scope + (doc["order_id"],))
@@ -463,6 +471,15 @@ class PostgresRepository(object):
             if (repo_record_time(doc.get("created_at")) != repo_record_time(old_row[1]) or
                     repo_record_time(previous.get("created_at")) != repo_record_time(old_row[1])):
                 raise repo_inconsistent("order creation timestamp changed")
+            if not fresh and not bump_version:
+                if doc.get("version") != previous.get("version"):
+                    raise repo_inconsistent("versionless save cannot change order version")
+                if previous.get("updated_at") is not None and doc.get("updated_at") != previous.get("updated_at"):
+                    raise repo_inconsistent("versionless save cannot change order updated_at")
+                mutated = [key for key in (set(previous) | set(doc)) - repo_VERSIONLESS_MUTABLE_FIELDS
+                           if (key in previous) != (key in doc) or previous.get(key) != doc.get(key)]
+                if mutated:
+                    raise repo_inconsistent("versionless save cannot mutate order fields: " + ",".join(sorted(mutated)))
             if not explicit_children:
                 selected = {field for field in repo_CHILD_TABLES.values()
                             if doc.get(field, []) != previous.get(field, [])}
@@ -529,7 +546,8 @@ class PostgresRepository(object):
             doc["reconcile_due_at"] = repo_EPOCH
         if not fresh and bump_version:
             doc["version"] = int(doc.get("version", 0)) + 1
-        doc["updated_at"] = iso_datetime()
+        if fresh or bump_version or not doc.get("updated_at"):
+            doc["updated_at"] = iso_datetime()
         cancel_ready = bool(pending_cancellations(doc))
         cur.execute("INSERT INTO " + self.repo_s + ".orders(account_type,account_id,order_id,client_order_id,request_hash,"
                     "remark,active,document,submission_status,cancel_ready,reconcile_pending,reconcile_priority,reconcile_due_at,"

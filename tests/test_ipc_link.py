@@ -208,6 +208,22 @@ class LinkIntegrationTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, "AUTHORITY_UNAVAILABLE")
         self.assertEqual(peer.calls, [("order.submit", {"fake": True})])
 
+    def test_order_authority_dict_lease_honors_host_remaining_seconds(self):
+        self.link.stop()
+        self.link = BridgeLink(self.name, "order", "bridge", "account")
+        self.link.authorize = lambda: {"authority": ["owner", 7], "remaining_seconds": 9.0}
+        self.link.start()
+        peer = self.connect(role="order")
+        wait_for(lambda: peer.runtime.authority == ["owner", 7])
+        remaining = peer.runtime.authority_until - time.monotonic()
+        self.assertGreater(remaining, 5.0)
+        self.assertLessEqual(remaining, 9.05)
+        self.assertEqual(
+            self.link.call("order.submit", {"wire": True}, metadata={"authority": ["owner", 7]})["method"],
+            "order.submit",
+        )
+        self.assertEqual(peer.calls, [("order.submit", {"wire": True})])
+
     def test_callback_ack_only_after_persistence_success(self):
         peer = self.connect()
         attempted = threading.Event()

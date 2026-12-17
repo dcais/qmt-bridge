@@ -94,6 +94,200 @@ class QmtRuntimeTests(unittest.TestCase):
         self.request()
         self.assertEqual([], self.calls)
 
+    def test_authority_survives_busy_window_over_half_second_within_host_lease(self):
+        challenge = self.runtime.challenge_id
+        self.now[0] = 0.05
+        self.frame(type='authority_grant', challenge_id=challenge,
+                   authority=['bridge', 1], remaining_seconds=9.0)
+        self.assertEqual(9.0, self.runtime.authority_until)
+
+        # QMT single thread busy for 1.2s (> 0.5s) and 5.0s without new grant: still authorized.
+        self.now[0] = 1.2
+        self.request('busy-1')
+        self.now[0] = 5.0
+        self.request('busy-2')
+        self.assertEqual(['order.submit', 'order.submit'], self.calls)
+
+        # Exceeding host granted remaining_seconds fails closed with AUTHORITY_UNAVAILABLE.
+        self.now[0] = 9.0
+        self.request('expired-lease')
+        self.assertEqual(['order.submit', 'order.submit'], self.calls)
+        res = [f for f in self.endpoint.sent if f.get('request_id') == 'expired-lease'][-1]
+        self.assertEqual(res['code'], 'AUTHORITY_UNAVAILABLE')
+
+    def test_inflight_authority_grant_survives_newer_challenge_without_drop(self):
+        c1 = self.runtime.challenge_id
+        self.now[0] = 0.25
+        self.runtime.tick()
+        c2 = self.runtime.challenge_id
+        self.assertNotEqual(c1, c2)
+        self.now[0] = 0.50
+        self.runtime.tick()
+        c3 = self.runtime.challenge_id
+        self.assertNotEqual(c2, c3)
+
+        # Delayed grant for c1 arrives after c2 and c3 were issued: must match c1 instead of dropping.
+        self.now[0] = 0.55
+        self.frame(type='authority_grant', challenge_id=c1,
+                   authority=['bridge', 1], remaining_seconds=9.0)
+        self.assertEqual(['bridge', 1], self.runtime.authority)
+        self.assertEqual(9.0, self.runtime.authority_until)
+        self.request('after-delayed-c1')
+        self.assertEqual(['order.submit'], self.calls)
+
+        # Consumed c1 cannot be replayed to extend or alter authority.
+        self.now[0] = 1.0
+        self.frame(type='authority_grant', challenge_id=c1,
+                   authority=['bridge', 2], remaining_seconds=9.0)
+        self.assertEqual(['bridge', 1], self.runtime.authority)
+        self.assertEqual(9.0, self.runtime.authority_until)
+
+    def test_out_of_order_authority_grant_monotonic_and_epoch_switch(self):
+        c1 = self.runtime.challenge_id
+        self.now[0] = 0.25
+        self.runtime.tick()
+        c2 = self.runtime.challenge_id
+
+        # Newer challenge c2 grant arrives first -> deadline = 0.25 + 9.5 = 9.75.
+        self.now[0] = 0.30
+        self.frame(type='authority_grant', challenge_id=c2,
+                   authority=['bridge', 1], remaining_seconds=9.5)
+        self.assertEqual(9.75, self.runtime.authority_until)
+
+        # Older challenge c1 grant arrives second (deadline = 0.0 + 9.0 = 9.0) -> must not shrink deadline.
+        self.now[0] = 0.35
+        self.frame(type='authority_grant', challenge_id=c1,
+                   authority=['bridge', 1], remaining_seconds=9.0)
+        self.assertEqual(9.75, self.runtime.authority_until)
+
+        # Epoch switch via newer challenge updates authority and rejects old epoch requests.
+        self.now[0] = 0.50
+        self.runtime.tick()
+        c3 = self.runtime.challenge_id
+        self.frame(type='authority_grant', challenge_id=c3,
+                   authority=['bridge', 2], remaining_seconds=8.0)
+        self.assertEqual(['bridge', 2], self.runtime.authority)
+        self.assertEqual(8.5, self.runtime.authority_until)
+
+        # Request carrying old epoch ['bridge', 1] fails closed; new epoch ['bridge', 2] succeeds.
+        self.request('stale-epoch')
+        res = [f for f in self.endpoint.sent if f.get('request_id') == 'stale-epoch'][-1]
+        self.assertEqual(res['code'], 'AUTHORITY_UNAVAILABLE')
+        self.frame(type='request', request_id='new-epoch', method='order.submit', params={},
+                   authority=['bridge', 2], expires_at=time.time() + 10)
+        self.assertEqual(['order.submit'], self.calls)
+
+        # Out-of-order delayed grant for an earlier challenge cannot revert a newer authority epoch.
+        self.now[0] = 1.0
+        self.runtime.tick()
+        c4 = self.runtime.challenge_id
+        self.now[0] = 1.25
+        self.runtime.tick()
+        c5 = self.runtime.challenge_id
+        self.frame(type='authority_grant', challenge_id=c5,
+                   authority=['bridge', 3], remaining_seconds=8.0)
+        self.assertEqual(['bridge', 3], self.runtime.authority)
+        self.frame(type='authority_grant', challenge_id=c4,
+                   authority=['bridge', 2], remaining_seconds=9.0)
+        self.assertEqual(['bridge', 3], self.runtime.authority)
+        self.assertEqual(9.25, self.runtime.authority_until)
+
+    def test_authority_grant_fail_closed_validation_and_configurable_cap(self):
+        # Invalid constructor parameters fail closed.
+        for bad in (0, -1, True, False, '10', float('nan'), float('inf'), 300.1):
+            with self.assertRaises(ValueError):
+                QmtRuntime('order', 'test', '123', 'pipe', lambda m, p: None,
+                           endpoint_factory=Endpoint, authority_lease_cap_seconds=bad)
+            with self.assertRaises(ValueError):
+                QmtRuntime('order', 'test', '123', 'pipe', lambda m, p: None,
+                           endpoint_factory=Endpoint, challenge_timeout_seconds=bad)
+            with self.assertRaises(ValueError):
+                QmtRuntime('order', 'test', '123', 'pipe', lambda m, p: None,
+                           endpoint_factory=Endpoint, challenge_interval_seconds=bad)
+        for bad_max in (0, -1, True, 1.5, '16'):
+            with self.assertRaises(ValueError):
+                QmtRuntime('order', 'test', '123', 'pipe', lambda m, p: None,
+                           endpoint_factory=Endpoint, max_pending_challenges=bad_max)
+
+        # Configurable cap bounds excessive host remaining_seconds.
+        rt = QmtRuntime('order', 'test', '123', 'pipe', lambda m, p: self.calls.append(m),
+                        endpoint_factory=Endpoint, clock=lambda: self.now[0],
+                        authority_lease_cap_seconds=8.0)
+        rt.tick()
+        rt.endpoint.frames.append(dict(type='welcome', protocol=1, role='order',
+                                       bridge_id='test', account_id='123', session_id='s-cap'))
+        rt.tick()
+        c1 = rt.challenge_id
+        rt.endpoint.frames.append(dict(type='authority_grant', session_id='s-cap',
+                                       challenge_id=c1, authority=['bridge', 1], remaining_seconds=999.0))
+        rt.tick()
+        self.assertEqual(8.0, rt.authority_until)
+
+        # Invalid remaining_seconds or malformed authority frames are rejected fail-closed.
+        invalid_grants = (
+            dict(authority=['bridge', 2], remaining_seconds=0),
+            dict(authority=['bridge', 2], remaining_seconds=-5.0),
+            dict(authority=['bridge', 2], remaining_seconds=float('nan')),
+            dict(authority=['bridge', 2], remaining_seconds=float('inf')),
+            dict(authority=['bridge', 2], remaining_seconds=float('-inf')),
+            dict(authority=['bridge', 2], remaining_seconds=True),
+            dict(authority=['bridge', 2], remaining_seconds='5'),
+            dict(authority=None, remaining_seconds=5.0),
+            dict(authority=['bridge'], remaining_seconds=5.0),
+            dict(authority=['', 2], remaining_seconds=5.0),
+            dict(authority=['bridge', 0], remaining_seconds=5.0),
+            dict(authority=['bridge', True], remaining_seconds=5.0),
+        )
+        for index, payload in enumerate(invalid_grants, start=1):
+            self.now[0] = index * 0.3
+            rt.tick()
+            cid = rt.challenge_id
+            rt.endpoint.frames.append(dict(type='authority_grant', session_id='s-cap',
+                                           challenge_id=cid, **payload))
+            rt.tick()
+            self.assertEqual(['bridge', 1], rt.authority)
+            self.assertEqual(8.0, rt.authority_until)
+
+    def test_pending_challenges_bounded_expired_and_cleared_on_disconnect(self):
+        rt = QmtRuntime('order', 'test', '123', 'pipe', lambda m, p: self.calls.append(m),
+                        endpoint_factory=Endpoint, clock=lambda: self.now[0],
+                        challenge_timeout_seconds=2.0, challenge_interval_seconds=0.25,
+                        max_pending_challenges=4)
+        rt.tick()
+        rt.endpoint.frames.append(dict(type='welcome', protocol=1, role='order',
+                                       bridge_id='test', account_id='123', session_id='s-bound'))
+        rt.tick()
+        first_challenge = rt.challenge_id
+
+        # Challenge expired past challenge_timeout_seconds is rejected even with large remaining_seconds.
+        self.now[0] = 2.01
+        rt.endpoint.frames.append(dict(type='authority_grant', session_id='s-bound',
+                                       challenge_id=first_challenge,
+                                       authority=['bridge', 1], remaining_seconds=9.0))
+        rt.tick()
+        self.assertIsNone(rt.authority)
+
+        # Unknown / empty / non-string challenge_id is rejected.
+        for bad_cid in (None, '', 123, 'unknown-challenge'):
+            rt.endpoint.frames.append(dict(type='authority_grant', session_id='s-bound',
+                                           challenge_id=bad_cid,
+                                           authority=['bridge', 1], remaining_seconds=9.0))
+            rt.tick()
+        self.assertIsNone(rt.authority)
+
+        # Issuing many unanswered challenges never exceeds max_pending_challenges.
+        for step in range(50):
+            self.now[0] = 3.0 + step * 0.25
+            rt.tick()
+            self.assertLessEqual(len(rt._pending_challenges), 4)
+
+        # disconnect clears pending challenges and authority state.
+        rt.disconnect()
+        self.assertEqual(len(rt._pending_challenges), 0)
+        self.assertIsNone(rt.challenge_id)
+        self.assertIsNone(rt.authority)
+        self.assertEqual(0.0, rt.authority_until)
+
     def test_close_during_execute_defers_endpoint_release_and_stops_queue(self):
         executed = []
         def execute(method, params):

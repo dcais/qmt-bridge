@@ -10,6 +10,22 @@ import threading
 from service.ipc_bridge.ipc_protocol.winpipe import PipeEndpoint
 
 
+DEFAULT_QMT_AUTHORITY_LEASE_CAP_SECONDS = 30.0
+MAX_QMT_AUTHORITY_LEASE_CAP_SECONDS = 300.0
+DEFAULT_QMT_CHALLENGE_TIMEOUT_SECONDS = 5.0
+DEFAULT_QMT_CHALLENGE_INTERVAL_SECONDS = 0.25
+DEFAULT_QMT_MAX_PENDING_CHALLENGES = 32
+
+
+def _positive_bounded_seconds(value, name, maximum):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(name + ' must be a positive finite number')
+    result = float(value)
+    if not math.isfinite(result) or result <= 0 or result > maximum:
+        raise ValueError(name + ' is outside its valid range')
+    return result
+
+
 def console_log(level, message, **fields):
     """Bounded metadata only; never serialize request/response or native objects."""
     allowed = ('request_id', 'method', 'elapsed_ms', 'code', 'qmt_method', 'qmt_call_id',
@@ -39,11 +55,33 @@ class QmtRuntime(object):
     def __init__(self, role, bridge_id, account_id, pipe_name, execute,
                  endpoint_factory=PipeEndpoint, clock=time.monotonic,
                  event_limit=4096, request_limit=100000, budget_ms=50,
-                 seen_grace_seconds=60.0):
+                 seen_grace_seconds=60.0,
+                 authority_lease_cap_seconds=DEFAULT_QMT_AUTHORITY_LEASE_CAP_SECONDS,
+                 challenge_timeout_seconds=DEFAULT_QMT_CHALLENGE_TIMEOUT_SECONDS,
+                 challenge_interval_seconds=DEFAULT_QMT_CHALLENGE_INTERVAL_SECONDS,
+                 max_pending_challenges=DEFAULT_QMT_MAX_PENDING_CHALLENGES):
         if role not in ('feed', 'order'):
             raise ValueError('invalid role')
         if role == 'order' and (not isinstance(account_id, str) or not account_id.strip()):
             raise ValueError('account_id must be nonempty string for order role')
+        self.authority_lease_cap_seconds = _positive_bounded_seconds(
+            authority_lease_cap_seconds,
+            'authority_lease_cap_seconds',
+            MAX_QMT_AUTHORITY_LEASE_CAP_SECONDS,
+        )
+        self.challenge_timeout_seconds = _positive_bounded_seconds(
+            challenge_timeout_seconds,
+            'challenge_timeout_seconds',
+            MAX_QMT_AUTHORITY_LEASE_CAP_SECONDS,
+        )
+        self.challenge_interval_seconds = _positive_bounded_seconds(
+            challenge_interval_seconds,
+            'challenge_interval_seconds',
+            MAX_QMT_AUTHORITY_LEASE_CAP_SECONDS,
+        )
+        if type(max_pending_challenges) is not int or max_pending_challenges < 1:
+            raise ValueError('max_pending_challenges must be a positive integer')
+        self.max_pending_challenges = max_pending_challenges
         self.role, self.bridge_id = role, bridge_id
         self.account_id = None if role == 'feed' else account_id
         self.pipe_name, self.execute = pipe_name, execute
@@ -67,12 +105,15 @@ class QmtRuntime(object):
         self.inbox = collections.deque()
         self.jobs = collections.deque()
         self.authority = None
-        self.authority_until = 0
+        self.authority_until = 0.0
+        self._authority_challenge_seq = 0
         self.challenge_id = None
-        self.challenge_until = 0
-        self.challenge_started = 0
-        self.next_challenge = 0
-        self.next_heartbeat = 0
+        self.challenge_until = 0.0
+        self.challenge_started = 0.0
+        self._challenge_seq = 0
+        self._pending_challenges = collections.OrderedDict()
+        self.next_challenge = 0.0
+        self.next_heartbeat = 0.0
         self.guard = threading.Lock()
         self.tick_guard = threading.Lock()
         self.capabilities = {'protocol': 1, 'callbacks': role == 'order'}
@@ -103,13 +144,56 @@ class QmtRuntime(object):
         self.session_id = None
         self.hello_sent = False
         self.authority = None
-        self.authority_until = 0
+        self.authority_until = 0.0
+        self._authority_challenge_seq = 0
         self.challenge_id = None
+        self.challenge_started = 0.0
+        self.challenge_until = 0.0
+        self._pending_challenges.clear()
         self.inbox.clear()
         self.jobs.clear()
         self.pending_ids.clear()
         self.sent_seq = 0
-        self.next_heartbeat = self.next_challenge = 0
+        self.next_heartbeat = self.next_challenge = 0.0
+
+    def _sync_latest_challenge(self):
+        if self._pending_challenges:
+            latest_id = next(reversed(self._pending_challenges))
+            started, expires, _ = self._pending_challenges[latest_id]
+            self.challenge_id = latest_id
+            self.challenge_started = started
+            self.challenge_until = expires
+        else:
+            self.challenge_id = None
+            self.challenge_started = 0.0
+            self.challenge_until = 0.0
+
+    def _prune_challenges(self, now):
+        while self._pending_challenges:
+            oldest_id = next(iter(self._pending_challenges))
+            if self._pending_challenges[oldest_id][1] > now:
+                break
+            del self._pending_challenges[oldest_id]
+        if len(self._pending_challenges) >= self.max_pending_challenges:
+            expired = [cid for cid, entry in self._pending_challenges.items() if entry[1] <= now]
+            for cid in expired:
+                del self._pending_challenges[cid]
+        if self.challenge_id is not None and self.challenge_id not in self._pending_challenges:
+            self._sync_latest_challenge()
+
+    def _issue_challenge(self, now):
+        self._prune_challenges(now)
+        while len(self._pending_challenges) >= self.max_pending_challenges:
+            self._pending_challenges.popitem(last=False)
+        self._challenge_seq += 1
+        challenge_id = str(uuid.uuid4())
+        expires = now + self.challenge_timeout_seconds
+        self._pending_challenges[challenge_id] = (now, expires, self._challenge_seq)
+        self.challenge_id = challenge_id
+        self.challenge_started = now
+        self.challenge_until = expires
+        self.next_challenge = now + self.challenge_interval_seconds
+        self._send({'type': 'authority_challenge', 'challenge_id': challenge_id})
 
     def close(self):
         self.closed = True
@@ -238,19 +322,37 @@ class QmtRuntime(object):
         if not self.session_id or frame.get('session_id') != self.session_id:
             return
         if kind == 'authority_grant':
+            now = self.clock()
+            self._prune_challenges(now)
+            challenge_id = frame.get('challenge_id')
             grant = frame.get('authority')
             remaining = frame.get('remaining_seconds')
-            if (self.challenge_id is not None and
-                    frame.get('challenge_id') == self.challenge_id and
-                    self.clock() < self.challenge_until and
-                    isinstance(grant, list) and len(grant) == 2 and
-                    isinstance(remaining, (int, float)) and not isinstance(remaining, bool) and
-                    math.isfinite(remaining) and remaining > 0):
-                deadline = min(self.challenge_until, self.challenge_started + min(remaining, 0.5))
-                if self.clock() >= deadline:
-                    return
-                self.authority, self.authority_until = grant, deadline
-                self.challenge_id = None
+            if (not isinstance(challenge_id, str) or not challenge_id or
+                    challenge_id not in self._pending_challenges):
+                return
+            started, expires, seq = self._pending_challenges.pop(challenge_id)
+            if challenge_id == self.challenge_id:
+                self._sync_latest_challenge()
+            if (now >= expires or
+                    not isinstance(grant, list) or len(grant) != 2 or
+                    not isinstance(grant[0], str) or not grant[0] or
+                    type(grant[1]) is not int or grant[1] < 1 or
+                    isinstance(remaining, bool) or not isinstance(remaining, (int, float)) or
+                    not math.isfinite(remaining) or remaining <= 0):
+                return
+            effective_remaining = min(float(remaining), self.authority_lease_cap_seconds)
+            deadline = started + effective_remaining
+            if now >= deadline:
+                return
+            if self.authority == grant:
+                if deadline > self.authority_until:
+                    self.authority_until = deadline
+                if seq > self._authority_challenge_seq:
+                    self._authority_challenge_seq = seq
+            elif seq >= self._authority_challenge_seq:
+                self.authority = grant
+                self.authority_until = deadline
+                self._authority_challenge_seq = seq
         elif kind == 'ack' and frame.get('boot_id') == self.boot_id:
             seq = frame.get('seq')
             if isinstance(seq, int) and not isinstance(seq, bool) and seq <= self.sent_seq:
@@ -304,11 +406,7 @@ class QmtRuntime(object):
             self._step_job()
         now = self.clock()
         if self.role == 'order' and now >= self.next_challenge:
-            self.challenge_id = str(uuid.uuid4())
-            self.challenge_started = now
-            self.challenge_until = now + 0.5
-            self.next_challenge = now + 0.15
-            self._send({'type': 'authority_challenge', 'challenge_id': self.challenge_id})
+            self._issue_challenge(now)
         if now >= self.next_heartbeat:
             self._send({'type': 'heartbeat', 'ready': True, 'authority_ready': self.authority is not None and now < self.authority_until and not self.gap, 'qmt_ms': (self.clock() - started) * 1000,
                         'gap': self.gap, 'seen_count': len(self.seen), 'capabilities': self.capabilities})
