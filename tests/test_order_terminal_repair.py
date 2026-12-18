@@ -1091,6 +1091,60 @@ class FillPrecisionObservationRepairTests(unittest.TestCase):
         self.assertEqual(self.repo.current["unassociated_evidence"], [])
         self.assertFalse(self.repo.current["reconcile_pending"])
 
+    def test_cross_day_reconcile_history_gap_count_is_non_business_and_cleared_on_repair(self):
+        # Equivalent-observation mode: midnight cross-day event sets reconcile_history_gap_count.
+        current, events, observations = equivalent_snapshots()
+        cross_day = copy.deepcopy(current)
+        cross_day["version"] = current["version"] + 1
+        cross_day["reconciliation_complete"] = False
+        cross_day["reconcile_history_gap_count"] = 1
+        events_with_gap = list(events) + [
+            (events[-1][0] + 1, "RECONCILE_STATE_CHANGED", "2026-09-29T00:00:01+00:00", cross_day)
+        ]
+        current_after = copy.deepcopy(cross_day)
+        current_after["reconcile_history_gap_count"] = 2
+
+        self.repo = Repo(current_after, events_with_gap)
+        self.repo.observations = observations
+        self.args = SimpleNamespace(
+            order_id="order-1", expected_version=current_after["version"],
+            checkpoint_event_seq=5, reason="cross-day reconcile_history_gap_count repair",
+            evidence_out=self.path, apply=False,
+            resolve_equivalent_observations=True, resolve_fill_precision_observations=False,
+        )
+        dry = tool.repair(self.repo, self.args)
+        self.assertEqual(dry["expected_state"]["execution_status"], "FILLED")
+        self.assertEqual(dry["expected_state"]["sync_status"], "COMPLETE")
+
+        self.args.apply = True
+        applied = tool.repair(self.repo, self.args)
+        self.assertEqual(applied["execution_status"], "FILLED")
+        self.assertNotIn("reconcile_history_gap_count", self.repo.current)
+        receipt = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertNotIn("reconcile_history_gap_count", receipt["expected_after"])
+        self.assertEqual(self.repo.current["sync_status"], "COMPLETE")
+        self.assertFalse(self.repo.current["reconcile_pending"])
+
+        # Strict terminal-gap mode also accepts reconcile_history_gap_count and strips it on repair.
+        strict_current, strict_events = snapshots("FILLED")
+        strict_cross_day = copy.deepcopy(strict_current)
+        strict_cross_day["version"] = strict_current["version"] + 1
+        strict_cross_day["reconcile_history_gap_count"] = 1
+        strict_events = list(strict_events) + [
+            (strict_events[-1][0] + 1, "RECONCILE_STATE_CHANGED", "2026-09-29T00:00:01+00:00", strict_cross_day)
+        ]
+        strict_repo = Repo(copy.deepcopy(strict_cross_day), strict_events)
+        strict_receipt = self.path.with_name("strict_gap_receipt.json")
+        strict_args = SimpleNamespace(
+            order_id="order-1", expected_version=strict_cross_day["version"],
+            checkpoint_event_seq=5, reason="strict cross-day gap count repair",
+            evidence_out=strict_receipt, apply=True,
+            resolve_equivalent_observations=False, resolve_fill_precision_observations=False,
+        )
+        strict_applied = tool.repair(strict_repo, strict_args)
+        self.assertEqual(strict_applied["execution_status"], "FILLED")
+        self.assertNotIn("reconcile_history_gap_count", strict_repo.current)
+
 
 if __name__ == "__main__":
     unittest.main()

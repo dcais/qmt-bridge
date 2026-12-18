@@ -39,7 +39,8 @@ NON_BUSINESS = frozenset((
     "version", "updated_at", "fact_version", "last_reconcile_round",
     "reconcile_round_fact_version", "last_reconcile_attempt_at", "last_reconciled_at",
     "reconcile_due_at", "reconcile_priority", "reconcile_requested", "reconcile_pending",
-    "last_reconcile_gap_since", "reconciliation_complete", "sync_status",
+    "last_reconcile_gap_since", "reconcile_history_gap_count",
+    "reconciliation_complete", "sync_status",
     "execution_status", "terminal_facts_fingerprint", "basket_cleanup_eligible",
     "cancel_status", "terminal_reconciliation_checkpoint"))
 TERMINAL = frozenset(("FILLED", "CANCELLED", "PARTIALLY_CANCELLED", "REJECTED"))
@@ -480,6 +481,7 @@ def repaired_candidate(current, checkpoint, proof, equivalent, fill_precision=Fa
             candidate["resolved_evidence"].append(resolved)
         candidate["unassociated_evidence"] = []
     candidate["reconcile_priority"] = False
+    candidate.pop("reconcile_history_gap_count", None)
     candidate["fact_version"] += 1
     # Reuse the audited historical success time; this is not a new QMT history query.
     mark_reconciled(candidate, now=checkpoint["last_reconciled_at"])
