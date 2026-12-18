@@ -1,5 +1,5 @@
 # -*- coding: gbk -*-
-# Last modified (Asia/Shanghai): 2026-12-07 18:33:49
+# Last modified (Asia/Shanghai): 2026-12-18 23:14:09
 
 # ---- order_bridge/common.py ----
 # QMT ORDER 运行参数（策略编辑器右侧“参数设置”，修改后停止并重新运行策略）
@@ -1057,6 +1057,74 @@ def state_native_order_references(row):
             state_id(row.get('native_order_ref') or raw.get('m_strOrderRef')))
 
 
+def state_order_rounded_avg_price_replay(doc, row, raw):
+    """Prove a multi-fill FILLED order snapshot only rounded avg price and recomputed trade amount."""
+    if not isinstance(row, dict) or not isinstance(raw, dict):
+        return False
+    if row.get('status') != 'FILLED':
+        return False
+    if state_status(state_value(raw, 'status', 'execution_status', 'm_nOrderStatus'),
+                    state_ORDER_STATUS) != 'FILLED':
+        return False
+    qmt_order_id = row.get('qmt_order_id')
+    trading_day = row.get('trading_day')
+    market = row.get('market')
+    item_id = row.get('item_id')
+    if not (qmt_order_id and trading_day and market and item_id):
+        return False
+    order_fills = [
+        fill for fill in doc.get('fills', ())
+        if fill.get('qmt_order_id') == qmt_order_id
+        and fill.get('trading_day') == trading_day
+        and fill.get('market') == market
+        and fill.get('item_id') == item_id
+    ]
+    if len(order_fills) < 2:
+        return False
+    fill_vol = 0
+    fill_amount = Decimal(0)
+    for fill in order_fills:
+        qty = fill.get('quantity')
+        amt = state_nonnegative_decimal(fill.get('amount'))
+        if isinstance(qty, bool) or not isinstance(qty, int) or qty <= 0 or amt is None:
+            return False
+        fill_vol += qty
+        fill_amount += amt
+    row_qty = row.get('quantity')
+    row_filled = row.get('filled_quantity')
+    incoming_vol = state_nonnegative_decimal(state_value(raw, 'filled_quantity', 'm_nVolumeTraded'))
+    incoming_qty = state_nonnegative_decimal(state_value(raw, 'quantity', 'm_nVolumeTotalOriginal'))
+    if (isinstance(row_qty, bool) or isinstance(row_filled, bool)
+            or incoming_vol is None or incoming_qty is None
+            or incoming_vol != incoming_vol.to_integral_value()
+            or incoming_qty != incoming_qty.to_integral_value()
+            or fill_vol <= 0
+            or not (fill_vol == row_qty == row_filled == int(incoming_vol) == int(incoming_qty))):
+        return False
+    known_raw = row.get('raw')
+    if not isinstance(known_raw, dict) or not known_raw:
+        return False
+    known_amount = state_nonnegative_decimal(known_raw.get('m_dTradeAmount'))
+    known_price = state_nonnegative_decimal(known_raw.get('m_dTradedPrice'))
+    incoming_amount = state_nonnegative_decimal(raw.get('m_dTradeAmount'))
+    incoming_price = state_nonnegative_decimal(raw.get('m_dTradedPrice'))
+    if None in (known_amount, known_price, incoming_amount, incoming_price):
+        return False
+    vol_dec = Decimal(fill_vol)
+    exact_avg = fill_amount / vol_dec
+    if (abs(known_amount - fill_amount) > Decimal('0.001')
+            or not state_float_representation_equal(known_price, exact_avg)):
+        return False
+    try:
+        rounded_3 = exact_avg.quantize(Decimal('0.001'), rounding=ROUND_HALF_UP)
+        rounded_2 = exact_avg.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+    except InvalidOperation:
+        return False
+    if incoming_price not in (rounded_3, rounded_2) or incoming_price == exact_avg:
+        return False
+    return abs(incoming_amount - incoming_price * vol_dec) <= Decimal('0.001')
+
+
 def state_equivalent_query_order(doc, row, raw, source):
     """Recognize only uniquely scoped duplicate snapshots, in either arrival order."""
     known_raw = row.get('raw') or {}
@@ -1099,25 +1167,35 @@ def state_equivalent_query_order(doc, row, raw, source):
     item = state_item(doc, ids)
     if len(candidates) != 1 or item is None or row.get('item_id') != item['item_id']:
         return False
-    # Time and strategy-type representations are retained in the observation log,
-    # but never used as identity evidence. Every other raw field must agree.
-    ignored = {'m_nOrderStrategyType', 'm_strInsertTime'}
+    if (('m_bEnable' in raw and type(raw['m_bEnable']) is not bool)
+            or ('m_bEnable' in known_raw and type(known_raw['m_bEnable']) is not bool)):
+        return False
+    # Time, channel-enable flag, and strategy-type representations are retained in the
+    # observation log, never used as identity evidence. Every other raw field must agree.
+    ignored = {'m_nOrderStrategyType', 'm_strInsertTime', 'm_bEnable'}
     if incoming_alias or (known_alias and source == 'callback'):
         ignored.update(('m_nRef', 'm_strOrderRef'))
     if stripped_terminal:
         ignored.update(('m_nTaskId', 'm_strRemark', 'm_strSource', 'm_strOrderStrategyType', 'm_strXTTrade'))
     amounts = {'amount', 'filled_amount', 'm_dTradeAmount'}
-    float_prices = {'m_dTradedPrice', 'm_dPrice'}
+    float_prices = {'m_dTradedPrice', 'm_dPrice', 'm_dLimitPrice'}
+    rounded_avg_replay = state_order_rounded_avg_price_replay(doc, row, raw)
     for key in set(raw) | set(known_raw):
         if key in ignored:
             continue
         if key in amounts:
-            if not state_amount_equivalent(raw.get(key), known_raw.get(key)):
-                return False
+            if state_amount_equivalent(raw.get(key), known_raw.get(key)):
+                continue
+            if rounded_avg_replay and key == 'm_dTradeAmount' and key in raw and key in known_raw:
+                continue
+            return False
         elif key in float_prices and key in raw and key in known_raw:
             left_dec, right_dec = state_nonnegative_decimal(raw.get(key)), state_nonnegative_decimal(known_raw.get(key))
-            if left_dec is None or right_dec is None or not state_float_representation_equal(left_dec, right_dec):
-                return False
+            if left_dec is not None and right_dec is not None and state_float_representation_equal(left_dec, right_dec):
+                continue
+            if rounded_avg_replay and key == 'm_dTradedPrice':
+                continue
+            return False
         elif key == 'm_nOpType' and stripped_terminal and key in raw and key in known_raw:
             if raw.get(key) != known_raw.get(key) and raw.get(key) not in (2147483647, '2147483647'):
                 return False
@@ -1666,12 +1744,13 @@ def mark_reconciled(doc, complete=True, now=None):
             and any(item.get('execution_status') in state_TERMINAL for item in doc['items'])):
         doc['terminal_facts_fingerprint'] = state_terminal_facts(doc)
     resolve_missing_order_evidence(doc)
-    doc['reconciliation_complete'] = bool(complete)
-    if complete:
+    effective_complete = bool(complete) and not doc.get('unassociated_evidence')
+    doc['reconciliation_complete'] = effective_complete
+    if effective_complete:
         doc['last_reconciled_at'] = now if isinstance(now, str) else iso_datetime(now)
         doc['reconcile_requested'] = False
-    recompute_order(doc, now=now, allow_local_complete=bool(complete))
-    if complete and doc['execution_status'] in state_TERMINAL and state_execution_finished(doc):
+    recompute_order(doc, now=now, allow_local_complete=effective_complete)
+    if effective_complete and doc['execution_status'] in state_TERMINAL and state_execution_finished(doc):
         doc['terminal_reconciliation_checkpoint'] = {
             'facts_fingerprint': state_reconciliation_facts(doc),
             'reconciled_at': doc['last_reconciled_at']}
@@ -3390,7 +3469,6 @@ class PostgresRepository(object):
                 if (
                     doc.get("sync_status") == "INCOMPLETE"
                     and doc.get("reconcile_pending")
-                    and doc.get("reconcile_requested")
                     and doc.get("unassociated_evidence")
                 ):
                     self.repo_save(cur, doc, None, child_fields=(), bump_version=False)

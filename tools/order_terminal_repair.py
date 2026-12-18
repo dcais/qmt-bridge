@@ -28,7 +28,8 @@ from service.ipc_bridge.order.state import (apply_observation, observation_ident
                                 mark_reconciled, reconcile_pending, recompute_order,
                                 state_execution_finished, state_reconciliation_facts,
                                 is_order_active, state_value, state_fill_cent_precision,
-                                state_float_representation_equal, state_nonnegative_decimal)  # noqa: E402
+                                state_float_representation_equal, state_nonnegative_decimal,
+                                state_order_rounded_avg_price_replay)  # noqa: E402
 from tools.order_admin import config_from_args  # noqa: E402
 from service.ipc_bridge.order.event_correction import correction_source_refs, correction_notice  # noqa: E402
 
@@ -255,13 +256,19 @@ def prove_query_noop(checkpoint, kind, raw, source, observed_at, fill_precision=
             "query references are neither original nor derived")
     ignored = {"m_nRef", "m_strOrderRef", "m_nOrderStrategyType"}
     if kind == "order":
-        ignored.add("m_strInsertTime")
+        require("m_bEnable" not in raw or type(raw["m_bEnable"]) is bool,
+                "query raw field m_bEnable must be boolean")
+        require("m_bEnable" not in known_raw or type(known_raw["m_bEnable"]) is bool,
+                "checkpoint raw field m_bEnable must be boolean")
+        ignored.update(("m_strInsertTime", "m_bEnable"))
     if stripped:
         ignored.update(("m_nTaskId", "m_strRemark", "m_strSource", "m_strOrderStrategyType", "m_strXTTrade"))
     amount_fields = {"amount", "filled_amount", "m_dTradeAmount"}
-    float_price_fields = {"m_dPrice", "m_dTradedPrice"}
+    float_price_fields = {"m_dPrice", "m_dTradedPrice", "m_dLimitPrice"}
     cent_precision = (fill_precision and kind == "deal"
                       and state_fill_cent_precision(checkpoint, known, raw, source))
+    rounded_avg_replay = (kind == "order"
+                          and state_order_rounded_avg_price_replay(checkpoint, order, raw))
     if fill_precision and kind == "deal":
         ignored.update(("m_dCommission", "m_dComssion", "m_dComission"))
     for key in set(raw) | set(known_raw):
@@ -274,8 +281,9 @@ def prove_query_noop(checkpoint, kind, raw, source, observed_at, fill_precision=
         if tolerance is None and key in float_price_fields and key in raw and key in known_raw:
             left_dec = state_nonnegative_decimal(raw.get(key))
             right_dec = state_nonnegative_decimal(known_raw.get(key))
-            same = (left_dec is not None and right_dec is not None
-                    and state_float_representation_equal(left_dec, right_dec))
+            same = ((left_dec is not None and right_dec is not None
+                     and state_float_representation_equal(left_dec, right_dec))
+                    or (rounded_avg_replay and key == "m_dTradedPrice"))
         elif (tolerance is None and key == "m_nOpType" and kind == "order" and stripped
               and key in raw and key in known_raw):
             same = (raw.get(key) == known_raw.get(key)
@@ -287,6 +295,8 @@ def prove_query_noop(checkpoint, kind, raw, source, observed_at, fill_precision=
                 left, right = Decimal(str(raw.get(key))), Decimal(str(known_raw.get(key)))
                 same = (left.is_finite() and right.is_finite() and left >= 0 and right >= 0
                         and (abs(left - right) <= tolerance
+                             or (rounded_avg_replay and key == "m_dTradeAmount"
+                                 and key in raw and key in known_raw)
                              or (cent_precision and key in amount_fields
                                  and left == Decimal(str(state_value(
                                      raw, "amount", "filled_amount", "m_dTradeAmount")))

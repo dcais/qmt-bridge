@@ -902,7 +902,6 @@ class PostgresRepository(object):
                 if (
                     doc.get("sync_status") == "INCOMPLETE"
                     and doc.get("reconcile_pending")
-                    and doc.get("reconcile_requested")
                     and doc.get("unassociated_evidence")
                 ):
                     self.repo_save(cur, doc, None, child_fields=(), bump_version=False)

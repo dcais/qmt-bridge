@@ -166,7 +166,8 @@ class FillPrecisionTests(unittest.TestCase):
             self.assertTrue(state.apply_observation(doc, 'deal', query, 'query'))
             evidence = copy.deepcopy(doc['unassociated_evidence'])
             state.mark_reconciled(doc, now='2026-09-25T07:00:00Z')
-            self.assertTrue(doc['reconciliation_complete'])
+            self.assertFalse(doc['reconciliation_complete'])
+            self.assertIsNone(doc.get('last_reconciled_at'))
             before = copy.deepcopy(doc)
             for i in range(274):
                 self.assertFalse(state.apply_observation(doc, 'deal', dict(query, m_nOrderStrategyType=i), 'query'))
@@ -184,7 +185,8 @@ class FillPrecisionTests(unittest.TestCase):
             self.assertTrue(state.apply_observation(doc, 'deal', query, 'query'))
             evidence = copy.deepcopy(doc['unassociated_evidence'])
             state.mark_reconciled(doc, now='2026-09-25T07:00:00Z')
-            self.assertTrue(doc['reconciliation_complete'])
+            self.assertFalse(doc['reconciliation_complete'])
+            self.assertIsNone(doc.get('last_reconciled_at'))
             before = copy.deepcopy(doc)
             for i in range(274):
                 raw = dict(query, m_nOrderStrategyType=i, m_dCommission=i * 0.01,
@@ -196,7 +198,7 @@ class FillPrecisionTests(unittest.TestCase):
                 self.assertFalse(state.apply_observation(doc, 'deal', raw, 'query'))
             self.assertEqual(doc, before)
             self.assertEqual(doc['unassociated_evidence'], evidence)
-            self.assertTrue(doc['reconciliation_complete'])
+            self.assertFalse(doc['reconciliation_complete'])
             self.assertTrue(state.reconcile_pending(doc))
             self.assertEqual(doc['sync_status'], 'INCOMPLETE')
 

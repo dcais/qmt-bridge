@@ -242,6 +242,160 @@ class ObservationEquivalenceTests(unittest.TestCase):
             bad_doc = copy.deepcopy(closed)
             self.assertFalse(state.state_equivalent_query_order(bad_doc, bad_doc['qmt_orders'][0], bad, 'query'))
 
+    def test_order_m_bEnable_boolean_cross_channel_diff_allowed_and_non_bool_rejected(self):
+        for state in self.states():
+            closed, original, alias, fill = self.closed(state)
+            original_enabled = dict(original, m_bEnable=True)
+            closed['qmt_orders'][0]['raw'] = copy.deepcopy(original_enabled)
+
+            # Cross-channel bool diff (True <-> False) and missing m_bEnable are equivalent.
+            for incoming_value in (False, True, ...):
+                doc = copy.deepcopy(closed)
+                query = dict(alias)
+                if incoming_value is ...:
+                    query.pop('m_bEnable', None)
+                else:
+                    query['m_bEnable'] = incoming_value
+                self.assertFalse(state.apply_observation(doc, 'order', query, 'query'))
+                self.assertEqual(doc, closed)
+
+            # Reverse direction: query-originated m_bEnable=False vs callback alias m_bEnable=True.
+            closed_false = copy.deepcopy(closed)
+            closed_false['qmt_orders'][0]['raw']['m_bEnable'] = False
+            closed_false['qmt_orders'][0]['source'] = 'query'
+            doc = copy.deepcopy(closed_false)
+            self.assertFalse(state.apply_observation(doc, 'order', dict(alias, m_bEnable=True), 'callback'))
+            self.assertEqual(doc, closed_false)
+
+            # Non-bool dirty values (including 1/0 which equal True/False in Python) must be rejected.
+            for dirty in (1, 0, 'false', 'true', None, []):
+                with self.subTest(module=state.__name__, dirty=dirty):
+                    doc = copy.deepcopy(closed)
+                    self.assertTrue(state.apply_observation(doc, 'order', dict(alias, m_bEnable=dirty), 'query'))
+                    self.assertEqual(doc['unassociated_evidence'][0]['reason'], 'CONFLICTING_ORDER_REFERENCE')
+                    self.assertEqual(doc['sync_status'], 'INCOMPLETE')
+
+    def test_order_limit_price_ulp_noise_allowed_and_real_tick_change_rejected(self):
+        for state in self.states():
+            closed, original, alias, unused_fill = self.closed(state)
+            for base_price, ulp_price, real_change in (
+                (101.064, 101.06400000000001, 101.065),
+                (2.022, 2.0220000000000002, 2.023),
+            ):
+                with self.subTest(module=state.__name__, base_price=base_price):
+                    baseline = copy.deepcopy(closed)
+                    baseline['qmt_orders'][0]['raw']['m_dLimitPrice'] = base_price
+                    doc = copy.deepcopy(baseline)
+                    self.assertFalse(state.apply_observation(
+                        doc, 'order', dict(alias, m_dLimitPrice=ulp_price), 'query'))
+                    self.assertEqual(doc, baseline)
+
+                    bad_doc = copy.deepcopy(baseline)
+                    self.assertTrue(state.apply_observation(
+                        bad_doc, 'order', dict(alias, m_dLimitPrice=real_change), 'query'))
+                    self.assertEqual(bad_doc['unassociated_evidence'][0]['reason'], 'CONFLICTING_ORDER_REFERENCE')
+
+    def test_multifill_rounded_avg_price_replay_allowed_and_unsafe_mutations_rejected(self):
+        scenarios = (
+            # Real staging case 1: 513310.SH SELL 16800 (4000@3.735 + 12800@3.734 = 62735.2)
+            ('513310.SH', 'SELL', 49, 16800,
+             [(4000, '14940.0', 3.735), (12800, '47795.2', 3.734)],
+             3.734238095238095, 62735.2, 3.734, 62731.2),
+            # Real staging case 2: 513290.SH BUY 9900 (2400@2.020 + 7500@2.021 = 20005.5)
+            ('513290.SH', 'BUY', 48, 9900,
+             [(2400, '4848.0', 2.020), (7500, '15157.5', 2.021)],
+             2.020757575757576, 20005.500000000004, 2.021, 20007.899999999998),
+            # 2-decimal rounding case: 100@10.01 + 100@10.02 = 2003.0 -> exact 10.015 -> rounded 10.02 -> 2004.0
+            ('600000.SH', 'BUY', 48, 200,
+             [(100, '1001.0', 10.01), (100, '1002.0', 10.02)],
+             10.015, 2003.0, 10.02, 2004.0),
+        )
+        for state in self.states():
+            for symbol, side, offset, total_qty, fills_spec, exact_px, exact_amt, rounded_px, rounded_amt in scenarios:
+                with self.subTest(module=state.__name__, symbol=symbol):
+                    doc = document(algo=False)
+                    doc['items'][0]['symbol'] = symbol
+                    doc['items'][0]['side'] = side
+                    doc['items'][0]['requested_quantity'] = total_qty
+                    inst = symbol.split('.')[0]
+                    base_order = dict(
+                        order(oid='22201', status=56, filled=total_qty),
+                        m_strInstrumentID=inst, m_strExchangeID='SH', m_nOffsetFlag=offset,
+                        m_nVolumeTotalOriginal=total_qty, m_nVolumeTraded=total_qty,
+                        m_nRef=1082153015, m_strOrderRef='9215126258109940731',
+                        m_strAccountID=doc['account_id'], m_strRemark=doc['remark'], m_nTaskId=1,
+                        m_dTradedPrice=exact_px, m_dTradeAmount=exact_amt,
+                        m_dLimitPrice=rounded_px, m_bEnable=True,
+                        m_nOrderStrategyType=-2, m_strInsertTime='101500',
+                    )
+                    state.apply_observation(doc, 'order', base_order, 'callback')
+                    for idx, (fqty, famt, fpx) in enumerate(fills_spec, 1):
+                        fill_raw = dict(
+                            deal(tid=f'fill-{idx}', quantity=fqty, amount=famt, oid='22201'),
+                            m_strInstrumentID=inst, m_strExchangeID='SH', m_nOffsetFlag=offset,
+                            m_dPrice=fpx, m_strAccountID=doc['account_id'],
+                            m_strRemark=doc['remark'], m_nTaskId=1,
+                        )
+                        state.apply_observation(doc, 'deal', fill_raw, 'callback')
+                    state.mark_reconciled(doc, now='2026-12-18T06:00:00Z')
+                    self.assertTrue(state.state_execution_finished(doc))
+                    closed = copy.deepcopy(doc)
+
+                    # Positive: post-market alias + m_bEnable=False + rounded avg price/amount.
+                    replayed = dict(
+                        base_order, m_nRef=0, m_strOrderRef='SH_22201', m_bEnable=False,
+                        m_dTradedPrice=rounded_px, m_dTradeAmount=rounded_amt,
+                        m_nOrderStrategyType=-1538491512, m_strInsertTime='201542',
+                    )
+                    self.assertFalse(state.apply_observation(doc, 'order', replayed, 'query'))
+                    self.assertEqual(doc, closed)
+                    # Original raw and fill amounts are never overwritten.
+                    self.assertEqual(doc['qmt_orders'][0]['raw'], base_order)
+                    self.assertEqual(doc['filled_amount'], str(sum(
+                        state.Decimal(famt) for _, famt, _ in fills_spec)))
+
+                    # Negatives: wrong recomputed amount, non-aligned price, unrounded price with changed amount.
+                    for bad_mut in (
+                        {'m_dTradeAmount': rounded_amt + 0.01},
+                        {'m_dTradedPrice': round(rounded_px + 0.002, 4),
+                         'm_dTradeAmount': round((rounded_px + 0.002) * total_qty, 4)},
+                        {'m_dTradedPrice': exact_px, 'm_dTradeAmount': rounded_amt},
+                    ):
+                        bad_doc = copy.deepcopy(closed)
+                        self.assertTrue(state.apply_observation(
+                            bad_doc, 'order', dict(replayed, **bad_mut), 'query'))
+                        self.assertEqual(bad_doc['unassociated_evidence'][0]['reason'],
+                                         'CONFLICTING_ORDER_REFERENCE')
+
+            # Single-fill order must NEVER qualify for rounded avg price replay.
+            closed_single, original, alias, unused_fill = self.closed(state)
+            single_doc = copy.deepcopy(closed_single)
+            self.assertFalse(state.state_order_rounded_avg_price_replay(
+                single_doc, single_doc['qmt_orders'][0],
+                dict(alias, m_dTradedPrice=8.47, m_dTradeAmount=847.5)))
+            self.assertTrue(state.apply_observation(
+                single_doc, 'order', dict(alias, m_dTradedPrice=8.48, m_dTradeAmount=848.0), 'query'))
+            self.assertEqual(single_doc['unassociated_evidence'][0]['reason'], 'CONFLICTING_ORDER_REFERENCE')
+
+    def test_mark_reconciled_with_unassociated_evidence_preserves_timestamp_and_flags(self):
+        for state in self.states():
+            doc, unused_orig, alias, unused_fill = self.closed(state)
+            before_ts = doc['last_reconciled_at']
+            # Inject a conflict to quarantine the order.
+            self.assertTrue(state.apply_observation(doc, 'order', dict(alias, m_dTradeAmount=999), 'query'))
+            doc['reconcile_requested'] = True
+            self.assertFalse(doc['reconciliation_complete'])
+            self.assertTrue(doc['unassociated_evidence'])
+
+            changed = state.mark_reconciled(doc, complete=True, now='2026-12-18T14:49:00+00:00')
+            self.assertFalse(changed)
+            self.assertEqual(doc['last_reconciled_at'], before_ts)
+            self.assertFalse(doc['reconciliation_complete'])
+            self.assertTrue(doc['reconcile_requested'])
+            self.assertEqual(doc['sync_status'], 'INCOMPLETE')
+            self.assertEqual(doc['execution_status'], 'INCOMPLETE')
+            self.assertTrue(doc['reconcile_pending'])
+
 
 if __name__ == '__main__':
     unittest.main()

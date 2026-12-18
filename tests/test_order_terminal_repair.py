@@ -937,9 +937,159 @@ class FillPrecisionObservationRepairTests(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(saved_calls[-1], (None, False, start_ver))
 
+        # Same-day complete=True with non-empty unassociated_evidence must ALSO be a versionless noop.
+        before_updated_at = doc.get("updated_at")
+        before_last_reconciled = doc.get("last_reconciled_at")
+        ok_complete = tool.PostgresRepository.finish_reconcile(
+            fake_repo, doc["order_id"], doc["fact_version"], True, stamp="2026-12-18T14:50:00+00:00")
+        self.assertTrue(ok_complete)
+        self.assertEqual(saved_calls[-1], (None, False, start_ver))
+        self.assertEqual(doc.get("updated_at"), before_updated_at)
+        self.assertEqual(doc.get("last_reconciled_at"), before_last_reconciled)
+
         gap = tool.PostgresRepository.mark_reconcile_gap(fake_repo, "2026-11-27T00:00:00+00:00")
         self.assertEqual(gap["marked"], 0)
         self.assertEqual(saved_calls[-1], (None, False, start_ver))
+
+        # Even if legacy code had cleared reconcile_requested on a quarantined order,
+        # mark_reconcile_gap must not emit duplicate RECONCILE_GAP events or bump version.
+        doc["reconcile_requested"] = False
+        gap_legacy = tool.PostgresRepository.mark_reconcile_gap(fake_repo, "2026-11-28T00:00:00+00:00")
+        self.assertEqual(gap_legacy["marked"], 0)
+        self.assertEqual(saved_calls[-1], (None, False, start_ver))
+
+        # First real RECONCILE_GAP on a normal (non-quarantined) order still emits RECONCILE_GAP.
+        normal_doc = copy.deepcopy(doc)
+        normal_doc["unassociated_evidence"] = []
+        normal_doc["reconcile_requested"] = False
+        normal_doc.pop("reconcile_history_gap_count", None)
+        normal_calls = []
+        normal_repo = object.__new__(tool.PostgresRepository)
+        normal_repo.repo_s = "qmt_order"
+        normal_repo.repo_scope = ("STOCK", "account-1")
+        normal_repo.account_type = "STOCK"
+        normal_repo.account_id = "account-1"
+        normal_repo.repo_run = lambda cb, mutation=False: cb(MiniCur(normal_doc))
+        normal_repo.repo_load = lambda cur, oid, lock=False: copy.deepcopy(cur.row_doc)
+        normal_repo.repo_require = lambda d: d
+        normal_repo.repo_save = lambda cur, d, ev, **kw: normal_calls.append(
+            (ev, kw.get("bump_version", True), d["version"]))
+        gap_real = tool.PostgresRepository.mark_reconcile_gap(normal_repo, "2026-11-29T00:00:00+00:00")
+        self.assertEqual(gap_real["marked"], 1)
+        self.assertEqual(normal_calls[-1], ("RECONCILE_GAP", True, start_ver))
+
+    def test_validate_equivalent_accepts_m_bEnable_limit_ulp_and_multifill_rounded_avg_and_rejects_bad(self):
+        _, old_events = snapshots("FILLED")
+        checkpoint = old_events[0][3]
+        checkpoint.update(account_type="STOCK", unassociated_evidence=[], resolved_evidence=[])
+        checkpoint["items"][0].update(
+            symbol="513310.SH", side="SELL", requested_quantity=16800,
+            filled_quantity=16800, filled_amount="62735.2")
+        checkpoint.update(filled_quantity=16800, filled_amount="62735.2")
+        raw = {
+            "m_strAccountID": "account-1", "m_strRemark": "qbtest", "m_strOrderSysID": "12046",
+            "m_nTaskId": 17, "m_strInsertDate": "20261218", "m_strExchangeID": "SH",
+            "m_strInstrumentID": "513310", "m_nOffsetFlag": 49,
+            "m_nVolumeTotalOriginal": 16800, "m_nVolumeTraded": 16800,
+            "m_nOrderStatus": 56,
+            "m_dTradedPrice": 3.734238095238095, "m_dTradeAmount": 62735.2,
+            "m_dLimitPrice": 3.7340000000000004, "m_bEnable": True,
+            "m_nRef": 1082153015, "m_strOrderRef": "9215126258109940731",
+            "m_strInsertTime": "101500",
+            "m_strSource": "IPC_ORDER", "m_strOrderStrategyType": "函数下单",
+            "m_strXTTrade": "本终端", "m_nOrderStrategyType": 555157360, "m_nOpType": 24,
+        }
+        row = checkpoint["qmt_orders"][0]
+        row.update({key: value for key, value in tool.observation_identifiers("order", raw).items()})
+        row.update(quantity=16800, filled_quantity=16800, status="FILLED", terminal=True,
+                   raw=copy.deepcopy(raw), source="callback",
+                   native_ref="1082153015", native_order_ref="9215126258109940731",
+                   observed_at="2026-12-18T02:15:00+00:00")
+        fill_template = copy.deepcopy(checkpoint["fills"][0])
+        checkpoint["fills"] = []
+        for idx, (tid, qty, amt, px) in enumerate((
+            ("t-1", 4000, "14940.0", 3.735),
+            ("t-2", 12800, "47795.2", 3.734),
+        ), 1):
+            f = copy.deepcopy(fill_template)
+            f.update(
+                record_id="00000000-0000-4000-8000-00000000000{}".format(idx),
+                fill_key=["20261218", "SH", tid], trade_id=tid,
+                trading_day="20261218", market="SH", qmt_order_id="12046",
+                account_id="account-1", remark="qbtest", symbol="513310.SH", side="SELL",
+                qmt_task_id="17", quantity=qty, amount=amt,
+                raw={**raw, "trade_id": tid, "m_nVolume": qty, "m_dPrice": px, "m_dTradeAmount": float(amt)},
+            )
+            checkpoint["fills"].append(f)
+        mark_reconciled(checkpoint, now=checkpoint["last_reconciled_at"])
+        events = [(5, "RECONCILE_STATE_CHANGED", "2026-12-18T02:16:00+00:00", checkpoint)]
+
+        # 20:15 alias + m_bEnable=False + m_dLimitPrice 1-ULP + rounded avg price & recomputed amount
+        post_alias = {
+            **raw, "m_nRef": 0, "m_strOrderRef": "SH_12046", "m_bEnable": False,
+            "m_dLimitPrice": 3.734, "m_dTradedPrice": 3.734, "m_dTradeAmount": 62731.2,
+            "m_strInsertTime": "201542", "m_nOrderStrategyType": 0,
+        }
+        stamp = "2026-12-18T12:15:42+00:00"
+        evidence = {"kind": "order", "raw": post_alias, "source": "query",
+                    "reason": "CONFLICTING_ORDER_REFERENCE", "observed_at": stamp,
+                    "evidence_id": tool.fingerprint({"kind": "order", "raw": post_alias,
+                                                     "reason": "CONFLICTING_ORDER_REFERENCE"})}
+        quarantined = copy.deepcopy(checkpoint)
+        quarantined["unassociated_evidence"].append(evidence)
+        quarantined.update(version=checkpoint["version"] + 1, reconciliation_complete=False,
+                           reconcile_requested=True, reconcile_priority=True)
+        recompute_order(quarantined)
+        events.append((6, "QMT_OBSERVATION", stamp, quarantined))
+
+        # 20:20 native-ref query + 20:38 stripped query both carry rounded avg price & m_bEnable=False
+        post_native_2020 = {**post_alias, "m_nRef": 1082153015, "m_strOrderRef": "9215126258109940731"}
+        post_stripped_2038 = {
+            **post_alias, "m_nTaskId": -1, "m_strRemark": "", "m_strSource": "",
+            "m_strOrderStrategyType": "", "m_strXTTrade": "其他终端", "m_nOpType": 2147483647,
+        }
+        observations = [
+            (101, "order", post_alias, "query", stamp, True, "order-1"),
+            (102, "order", post_native_2020, "query", "2026-12-18T12:20:00+00:00", True, "order-1"),
+            (103, "order", post_stripped_2038, "query", "2026-12-18T12:38:00+00:00", True, "order-1"),
+        ]
+
+        # Positive end-to-end dry-run and apply
+        self.repo = Repo(copy.deepcopy(quarantined), events)
+        self.repo.observations = list(observations)
+        self.args = SimpleNamespace(
+            order_id="order-1", expected_version=quarantined["version"],
+            checkpoint_event_seq=5, reason="item140 e2e repair proof",
+            evidence_out=self.path, apply=False,
+            resolve_equivalent_observations=True, resolve_fill_precision_observations=False,
+        )
+        dry = tool.repair(self.repo, self.args)
+        self.assertEqual(dry["expected_state"]["execution_status"], "FILLED")
+        self.assertEqual(dry["expected_state"]["sync_status"], "COMPLETE")
+        self.assertFalse(dry["expected_active"])
+
+        # Negatives must all be refused by prove_query_noop
+        for bad_name, bad_obs in (
+            ("non_bool_m_bEnable", {**post_native_2020, "m_bEnable": 0}),
+            ("real_limit_price_change", {**post_native_2020, "m_dLimitPrice": 3.735}),
+            ("wrong_recomputed_amount", {**post_native_2020, "m_dTradeAmount": 62730.0}),
+            ("non_aligned_traded_price", {**post_native_2020, "m_dTradedPrice": 3.735, "m_dTradeAmount": 62748.0}),
+        ):
+            with self.subTest(bad=bad_name):
+                self.repo.observations = list(observations) + [
+                    (200, "order", bad_obs, "query", "2026-12-18T12:39:00+00:00", True, "order-1")
+                ]
+                with self.assertRaises(OrderError):
+                    tool.repair(self.repo, self.args)
+
+        # Apply succeeds once bad observation is removed
+        self.repo.observations = list(observations)
+        self.args.apply = True
+        applied = tool.repair(self.repo, self.args)
+        self.assertEqual(applied["execution_status"], "FILLED")
+        self.assertEqual(self.repo.current["filled_amount"], "62735.2")
+        self.assertEqual(self.repo.current["unassociated_evidence"], [])
+        self.assertFalse(self.repo.current["reconcile_pending"])
 
 
 if __name__ == "__main__":
