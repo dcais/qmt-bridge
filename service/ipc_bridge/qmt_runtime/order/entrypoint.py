@@ -4,7 +4,7 @@ from service.ipc_bridge.ipc_protocol.order_common import OrderError, parse_times
 from ..entrypoint import start
 from ..executor import console_log
 from .adapter import QmtAdapter
-from .query import dispatch_request
+from .query import dispatch_order_request
 
 
 def _submit_document(adapter, document, now=None):
@@ -45,7 +45,7 @@ def create_order_executor(context, apis, account_id, request_context):
         if method == 'order.query' and 'kind' in params:
             return adapter.query(params['kind'])
         request = params.get('request') if method == 'order.query' else {'method': method, 'params': params}
-        return dispatch_request(context, request, apis, account_id, logger=native_log)
+        return dispatch_order_request(context, request, apis, account_id, logger=native_log)
     return execute, adapter
 
 

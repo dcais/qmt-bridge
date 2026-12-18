@@ -1923,11 +1923,14 @@ class CompatibilityAndStaticSafetyTests(unittest.TestCase):
         for rel in (
             "service/ipc_bridge/ipc_protocol/winpipe.py",
             "service/ipc_bridge/qmt_runtime/executor.py",
+            "service/ipc_bridge/qmt_runtime/unified_scheduler.py",
+            "service/ipc_bridge/qmt_runtime/unified_executor.py",
+            "service/ipc_bridge/qmt_runtime/unified/entrypoint.py",
         ):
             src = (ROOT / rel).read_text(encoding="utf-8")
             ast.parse(src, filename=rel, feature_version=(3, 6))
 
-        for role in ("feed", "order"):
+        for role in ("feed", "order", "unified"):
             path = ROOT / "strategies" / f"ipc_{role}.py"
             text = path.read_bytes().decode("gbk")
             tree = ast.parse(text, filename=path.name, feature_version=(3, 6))
@@ -1935,15 +1938,17 @@ class CompatibilityAndStaticSafetyTests(unittest.TestCase):
             expected = builder.render(role).decode("gbk")
             self.assertEqual(builder.normalized(text), builder.normalized(expected))
 
-            # Static sanity check: QmtRuntime itself does not directly invoke event-wait primitives.
+            # Static sanity check: QmtRuntime / UnifiedQmtRuntime do not directly invoke event-wait primitives.
             # (Runtime nonblocking & error-close drain semantics are dynamically verified above.)
-            qmt_cls = next(
-                node for node in tree.body
-                if isinstance(node, ast.ClassDef) and node.name == "QmtRuntime"
-            )
-            for node in ast.walk(qmt_cls):
-                if isinstance(node, ast.Name):
-                    self.assertNotIn(node.id, ("wait_handles", "PipeWakeEvent", "_wait_multi"))
+            runtime_cls_names = ("QmtRuntime", "UnifiedQmtRuntime") if role == "unified" else ("QmtRuntime",)
+            for cls_name in runtime_cls_names:
+                qmt_cls = next(
+                    node for node in tree.body
+                    if isinstance(node, ast.ClassDef) and node.name == cls_name
+                )
+                for node in ast.walk(qmt_cls):
+                    if isinstance(node, ast.Name):
+                        self.assertNotIn(node.id, ("wait_handles", "PipeWakeEvent", "_wait_multi"))
 
 
 if __name__ == "__main__":

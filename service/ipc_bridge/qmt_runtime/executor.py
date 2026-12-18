@@ -2,12 +2,13 @@
 """QMT-only in-memory IPC executor; no persistence or worker threads."""
 import collections
 import json
+import os
 import time
 import math
 import uuid
 import threading
 
-from service.ipc_bridge.ipc_protocol.winpipe import PipeEndpoint
+from service.ipc_bridge.ipc_protocol.winpipe import LocalNamedMutex, PipeEndpoint
 
 
 DEFAULT_QMT_AUTHORITY_LEASE_CAP_SECONDS = 30.0
@@ -117,6 +118,9 @@ class QmtRuntime(object):
         self.guard = threading.Lock()
         self.tick_guard = threading.Lock()
         self.capabilities = {'protocol': 1, 'callbacks': role == 'order'}
+        self._mutex = None
+        if os.name == 'nt' and endpoint_factory is PipeEndpoint:
+            self._mutex = LocalNamedMutex(pipe_name)
 
     def _send(self, value):
         value.setdefault('boot_id', self.boot_id)
@@ -195,11 +199,23 @@ class QmtRuntime(object):
         self.next_challenge = now + self.challenge_interval_seconds
         self._send({'type': 'authority_challenge', 'challenge_id': challenge_id})
 
+    def _release_mutex(self):
+        mutex = self._mutex
+        self._mutex = None
+        if mutex is not None:
+            mutex.close()
+
+    def _shutdown_closed(self):
+        try:
+            self.disconnect()
+        finally:
+            self._release_mutex()
+
     def close(self):
         self.closed = True
         if self.tick_guard.acquire(False):
             try:
-                self.disconnect()
+                self._shutdown_closed()
             finally:
                 self.tick_guard.release()
         # An active tick owns native OVERLAPPED memory until its finally block.
@@ -374,9 +390,14 @@ class QmtRuntime(object):
         finally:
             try:
                 if self.closed:
-                    self.disconnect()
+                    self._shutdown_closed()
             finally:
                 self.tick_guard.release()
+            if self.closed and self.tick_guard.acquire(False):
+                try:
+                    self._shutdown_closed()
+                finally:
+                    self.tick_guard.release()
 
     def _tick(self):
         started = self.clock()

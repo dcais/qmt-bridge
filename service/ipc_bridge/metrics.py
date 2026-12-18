@@ -2,7 +2,7 @@
 import math
 
 from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry, Counter, Histogram, generate_latest
-from prometheus_client.core import CounterMetricFamily, GaugeMetricFamily
+from prometheus_client.core import CounterMetricFamily, GaugeMetricFamily, HistogramMetricFamily
 
 from .executors import (
     CONTROL_METHODS,
@@ -49,6 +49,7 @@ KNOWN_ERROR_CODES = frozenset({
     "QUEUE_FULL",
     "DOWNLOAD_TASKS_FULL",
     "DOWNLOAD_TASK_NOT_FOUND",
+    "DOWNLOAD_DISABLED_IN_UNIFIED",
     "RESULT_LIMIT_EXCEEDED",
     "API_UNAVAILABLE",
     "QMT_API_UNAVAILABLE",
@@ -160,6 +161,25 @@ KNOWN_ADMISSION_METHODS = frozenset({"submit_order", "cancel_order"})
 
 _ORDER_BG_QUEUE_KEYS = ("cancel", "submit", "prepare", "query", "results", "observations")
 _IPC_QUEUE_KEYS = ("pending", "pending_low", "outgoing_high", "outgoing_low", "events")
+_UNIFIED_TOPOLOGIES = (
+    "disconnected",
+    "partial",
+    "dual",
+    "unified_single",
+    "unified_split",
+    "hybrid",
+    "mixed_conflict",
+)
+_UNIFIED_PRIORITIES = ("p1", "p2", "p3", "p4")
+_UNIFIED_FAIRNESS_PRIORITIES = ("p2", "p3", "p4")
+_UNIFIED_SLICE_METHODS = (
+    "get_full_tick",
+    "get_market_data_ex",
+    "get_instrument_details",
+    "get_divid_factors_batch",
+    "get_weights_in_index",
+)
+_UNIFIED_WAIT_BUCKET_LABELS = ("0.005", "0.015", "0.05", "0.15", "0.5", "1.5", "+Inf")
 
 HTTP_DURATION_BUCKETS = (0.005, 0.02, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0)
 AUTHORITY_CHECK_DURATION_BUCKETS = (0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5)
@@ -487,10 +507,199 @@ class BridgeStateCollector:
             dropped.add_metric([], 0.0)
         yield dropped
 
+    def _read_unified_scheduler(self, link):
+        if link is None:
+            return None
+        snap_fn = getattr(link, "metrics_snapshot", None)
+        if not callable(snap_fn):
+            return None
+        try:
+            snap = snap_fn()
+        except Exception:
+            return None
+        if not isinstance(snap, dict) or not snap.get("connected"):
+            return None
+        caps = snap.get("capabilities")
+        if not isinstance(caps, dict) or caps.get("mode") != "unified":
+            return None
+        sched = snap.get("unified_scheduler")
+        return sched if isinstance(sched, dict) else None
+
+    def _collect_unified(self):
+        host = self._host
+        if host is None:
+            return
+        order_link = getattr(host, "order_link", None)
+        feed_link = getattr(host, "feed_link", None)
+        topology_fn = getattr(host, "topology_state", None)
+        if callable(topology_fn):
+            try:
+                topology, unified_mode, topology_conflict = topology_fn()
+            except Exception:
+                return
+        elif order_link is None and feed_link is None:
+            return
+        else:
+            topology, unified_mode, topology_conflict = "disconnected", 0, 0
+
+        if topology not in _UNIFIED_TOPOLOGIES:
+            topology = "disconnected"
+
+        unified_mode_metric = GaugeMetricFamily(
+            "qmt_bridge_unified_mode",
+            "Whether qmt-bridge is actively running in a unified IPC topology (1=yes, 0=no).",
+        )
+        unified_mode_metric.add_metric([], 1.0 if unified_mode else 0.0)
+        yield unified_mode_metric
+
+        conflict_metric = GaugeMetricFamily(
+            "qmt_bridge_unified_topology_conflict",
+            "Whether qmt-bridge detected a mixed or conflicting IPC topology (1=yes, 0=no).",
+        )
+        conflict_metric.add_metric([], 1.0 if topology_conflict else 0.0)
+        yield conflict_metric
+
+        topology_info = GaugeMetricFamily(
+            "qmt_bridge_topology_info",
+            "Current IPC bridge topology mode (1 for active topology, 0 otherwise).",
+            labels=["topology"],
+        )
+        for state_name in _UNIFIED_TOPOLOGIES:
+            topology_info.add_metric([state_name], 1.0 if state_name == topology else 0.0)
+        yield topology_info
+
+        ord_sched = self._read_unified_scheduler(order_link)
+        feed_sched = self._read_unified_scheduler(feed_link)
+        if ord_sched is None and feed_sched is None:
+            return
+
+        queue_depth = GaugeMetricFamily(
+            "qmt_bridge_unified_queue_depth",
+            "Current queued work units per priority tier in IPC_UNIFIED scheduler.",
+            labels=["priority"],
+        )
+        head_age = GaugeMetricFamily(
+            "qmt_bridge_unified_head_age_seconds",
+            "Age in seconds of the oldest queued work unit per priority tier.",
+            labels=["priority"],
+        )
+        dispatched = CounterMetricFamily(
+            "qmt_bridge_unified_dispatched",
+            "Total work units dispatched per priority tier in IPC_UNIFIED scheduler.",
+            labels=["priority"],
+        )
+        preemptions = CounterMetricFamily(
+            "qmt_bridge_unified_preemptions",
+            "Total strict-priority preemptions across IPC_UNIFIED scheduler.",
+        )
+        fairness_grants = CounterMetricFamily(
+            "qmt_bridge_unified_fairness_grants",
+            "Total anti-starvation fairness grants per priority tier.",
+            labels=["priority"],
+        )
+        slice_yields = CounterMetricFamily(
+            "qmt_bridge_unified_slice_yields",
+            "Total cooperative micro-slice yields per feed method.",
+            labels=["method"],
+        )
+        queue_wait = HistogramMetricFamily(
+            "qmt_bridge_unified_queue_wait_seconds",
+            "Queue waiting duration distribution per priority tier in seconds.",
+            labels=["priority"],
+        )
+
+        if topology == "unified_single":
+            primary = ord_sched if ord_sched is not None else feed_sched
+            tier_sources = {tier: primary for tier in _UNIFIED_PRIORITIES}
+            grant_sources = {tier: primary for tier in _UNIFIED_FAIRNESS_PRIORITIES}
+            slice_source = primary
+            preemption_sources = (primary,)
+        else:
+            # unified_split / hybrid / partial: p1/p2 from order_link, p3/p4 & slices from feed_link.
+            tier_sources = {
+                "p1": ord_sched,
+                "p2": ord_sched,
+                "p3": feed_sched,
+                "p4": feed_sched,
+            }
+            grant_sources = {
+                "p2": ord_sched,
+                "p3": feed_sched,
+                "p4": feed_sched,
+            }
+            slice_source = feed_sched
+            preemption_sources = tuple(s for s in (ord_sched, feed_sched) if s is not None)
+
+        for tier in _UNIFIED_PRIORITIES:
+            src = tier_sources.get(tier)
+            if not isinstance(src, dict):
+                continue
+            qd = src.get("queue_depth")
+            if isinstance(qd, dict) and _is_finite_number(qd.get(tier)) and qd[tier] >= 0:
+                queue_depth.add_metric([tier], float(qd[tier]))
+            ha = src.get("head_age_seconds")
+            if isinstance(ha, dict) and _is_finite_number(ha.get(tier)) and ha[tier] >= 0:
+                head_age.add_metric([tier], float(ha[tier]))
+            disp = src.get("dispatched")
+            if isinstance(disp, dict) and _is_finite_number(disp.get(tier)) and disp[tier] >= 0:
+                dispatched.add_metric([tier], float(disp[tier]))
+            wait_map = src.get("queue_wait_seconds")
+            if isinstance(wait_map, dict):
+                entry = wait_map.get(tier)
+                if isinstance(entry, dict):
+                    buckets = entry.get("buckets")
+                    total_sum = entry.get("sum")
+                    if (
+                        isinstance(buckets, list)
+                        and len(buckets) == 7
+                        and _is_finite_number(total_sum)
+                        and total_sum >= 0
+                        and all(_is_finite_number(b) and b >= 0 for b in buckets)
+                    ):
+                        nums = [float(b) for b in buckets]
+                        if all(nums[i] <= nums[i + 1] for i in range(6)):
+                            pairs = list(zip(_UNIFIED_WAIT_BUCKET_LABELS, nums))
+                            queue_wait.add_metric([tier], pairs, sum_value=float(total_sum))
+
+        preemption_total = 0.0
+        has_preemptions = False
+        for src in preemption_sources:
+            val = src.get("preemptions")
+            if _is_finite_number(val) and val >= 0:
+                preemption_total += float(val)
+                has_preemptions = True
+        if has_preemptions:
+            preemptions.add_metric([], preemption_total)
+
+        for tier in _UNIFIED_FAIRNESS_PRIORITIES:
+            src = grant_sources.get(tier)
+            if not isinstance(src, dict):
+                continue
+            grants = src.get("fairness_grants")
+            if isinstance(grants, dict) and _is_finite_number(grants.get(tier)) and grants[tier] >= 0:
+                fairness_grants.add_metric([tier], float(grants[tier]))
+
+        if isinstance(slice_source, dict):
+            yields = slice_source.get("slice_yields")
+            if isinstance(yields, dict):
+                for method in _UNIFIED_SLICE_METHODS:
+                    val = yields.get(method)
+                    if _is_finite_number(val) and val >= 0:
+                        slice_yields.add_metric([method], float(val))
+
+        yield queue_depth
+        yield head_age
+        yield dispatched
+        yield preemptions
+        yield fairness_grants
+        yield slice_yields
+        yield queue_wait
+
     def collect(self):
         yield from self._collect_executors()
         yield from self._collect_order()
         yield from self._collect_ipc()
+        yield from self._collect_unified()
         yield from self._collect_logger()
 
 

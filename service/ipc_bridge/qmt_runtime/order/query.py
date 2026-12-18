@@ -5,7 +5,7 @@ from .adapter import QmtAdapter
 from service.ipc_bridge.ipc_protocol.order_queries import qmt_history_capabilities
 from service.ipc_bridge.ipc_protocol.order_queries import normalize_request
 
-def qmt_json_value(value):
+def order_qmt_json_value(value):
     if value is None or isinstance(value, (bool, int, str)):
         return value
     if isinstance(value, float):
@@ -13,19 +13,19 @@ def qmt_json_value(value):
     if isinstance(value, (dt.datetime, dt.date)):
         return value.isoformat()
     if isinstance(value, (list, tuple)):
-        return [qmt_json_value(item) for item in value]
+        return [order_qmt_json_value(item) for item in value]
     if isinstance(value, dict):
-        return {str(key): qmt_json_value(item) for key, item in value.items()}
+        return {str(key): order_qmt_json_value(item) for key, item in value.items()}
     tolist = getattr(value, "tolist", None)
     if callable(tolist):
         try:
-            return qmt_json_value(tolist())
+            return order_qmt_json_value(tolist())
         except (TypeError, ValueError):
             pass
     item = getattr(value, "item", None)
     if callable(item):
         try:
-            return qmt_json_value(item())
+            return order_qmt_json_value(item())
         except (TypeError, ValueError):
             pass
     return str(value)
@@ -36,12 +36,12 @@ def qmt_fields_to_dict(value):
     for name in dir(value):
         if name.startswith("m_"):
             # 保留全部 m_ 字段；读取失败必须报错，不能静默遗漏账户或持仓数据。
-            result[name] = qmt_json_value(getattr(value, name))
+            result[name] = order_qmt_json_value(getattr(value, name))
     return result
 
 
 # 业务分发只由 QMT 定时回调执行，HTTP 线程不得直接调用此函数。
-def dispatch_request(ContextInfo, request, apis, account_id, logger=None, correlation=None):
+def dispatch_order_request(ContextInfo, request, apis, account_id, logger=None, correlation=None):
     if not isinstance(request, dict):
         raise OrderError(400, "INVALID_REQUEST", "request must be an object")
     method = request.get("method")
@@ -89,4 +89,4 @@ def dispatch_request(ContextInfo, request, apis, account_id, logger=None, correl
                         correlation=correlation)
     if not isinstance(result, dict):
         raise OrderError(500, "INVALID_QMT_RESULT", "get_smart_algo_param must return a dict")
-    return qmt_json_value(result)
+    return order_qmt_json_value(result)

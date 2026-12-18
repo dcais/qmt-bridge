@@ -1,9 +1,9 @@
 # IPC Bridge 接口与部署说明
 
-更新日期：2026-12-16。
+更新日期：2026-12-18。
 
 `ipc_bridge` 是外部 Python FastAPI 服务，统一接收 Feed 和 Order HTTP 请求。
-QMT 原生方法在 QMT 内的 `IPC_FEED`、`IPC_ORDER` 策略执行；数据库、订单状态、
+QMT 原生方法在 QMT 内的 `IPC_FEED`、`IPC_ORDER` 或第三可选统一策略 `IPC_UNIFIED`（`strategies/ipc_unified.py`）执行；数据库、订单状态、
 幂等、恢复、对账及文件日志由外部服务负责。当前使用 Windows 命名管道。
 原 `HTTP_FEED`、`HTTP_ORDER` 策略继续保留，是独立部署方式，仍为无认证策略；下文 Bearer Token 认证仅作用于统一 `ipc_bridge` HTTP 服务。
 
@@ -38,6 +38,8 @@ QMT 原生方法在 QMT 内的 `IPC_FEED`、`IPC_ORDER` 策略执行；数据库
 | `QMT_BRIDGE_HOST` | 默认 `127.0.0.1`；`0.0.0.0` 监听所有本机 IPv4 网卡 |
 | `QMT_BRIDGE_PORT` | HTTP 端口，默认 `8888`；下方示例使用 staging 的 `7777` |
 | `QMT_BRIDGE_ID` | 桥名，用于确定管道名称，默认 `default` |
+| `QMT_BRIDGE_ORDER_TARGET` | 可选；声明式交易通道路由目标，默认 `legacy`（连旧 `IPC_ORDER` 管道 `.order`），支持 `unified:<worker_id>`（连 `IPC_UNIFIED` 独立管道 `.u.<worker_id>.order`；`worker_id` 匹配 `[A-Za-z0-9_-]{1,32}`） |
+| `QMT_BRIDGE_FEED_TARGET` | 可选；声明式行情通道路由目标，默认 `legacy`（连旧 `IPC_FEED` 管道 `.feed`），支持 `unified:<worker_id>`（连 `IPC_UNIFIED` 独立管道 `.u.<worker_id>.feed`）。与 `ORDER_TARGET` 同时为 `unified:*` 时禁止仅大小写不同 |
 | `QMT_BRIDGE_ACCOUNT_ID` | `IPC_ORDER` 交易通道绑定账户，建议字符串形式保留前导零；`IPC_FEED` 行情通道不校验此账户 |
 | `QMT_BRIDGE_TOKEN` | **必填**；HTTP Bearer 认证令牌，至少 32 个可打印 ASCII 字符且不含空白字符 |
 | `QMT_BRIDGE_METRICS_TOKEN` | 可选；专用于 `GET /metrics` 的只读 Bearer 令牌（非空时同样要求 ≥32 个可打印 ASCII 字符且不含空白字符）。配置后 `GET /metrics` 同时接受该只读令牌与主 `QMT_BRIDGE_TOKEN`，但任何其他业务接口或非 `GET` 请求使用 `QMT_BRIDGE_METRICS_TOKEN` 均严格返回 `401` |
@@ -80,6 +82,12 @@ python -c "import secrets; print(secrets.token_urlsafe(32))"
 - `IPC_ORDER` 的 `bridge_id` 与 `account_id` 必须与选定环境（`QMT_BRIDGE_ID`、`QMT_BRIDGE_ACCOUNT_ID`）严格一致，可在 QMT 参数设置中填写；所有交易命令以及资金/持仓查询（`account`、`positions`、`account_evidence_v1`、`positions_evidence_v1`）均严格通过 `IPC_ORDER` 通道执行，绝不走 `IPC_FEED`。
 - `IPC_FEED` 仅需 `bridge_id` 与选定环境（`QMT_BRIDGE_ID`）一致，**不要求也不校验 `account_id`**（参数面板可留空、省略或填写任意值，且不调用 `set_account`）。可将 `IPC_FEED` 独立部署在同一台 Windows 宿主机的第二个纯行情 QMT 进程中，与主交易 QMT 进程（`IPC_ORDER`）物理隔离，避免慢行情阻塞交易线程；独立行情 QMT、主交易 QMT 与外部 `ipc_bridge` 必须运行在同一台 Windows 的**同一登录用户会话**下（受本地命名管道同用户 SID DACL 与会话边界约束）。
 - 平滑升级兼容：新版外部 Bridge 的 `feed` 通道对已运行的旧版 `ipc_feed.py` 保持握手向后兼容（先升级外部 Bridge，再按需更新或迁移 `IPC_FEED` 到独立行情 QMT）。
+- 第三可选策略 `IPC_UNIFIED`（`strategies/ipc_unified.py`）支持 4 种声明式拓扑（`QMT_BRIDGE_ORDER_TARGET` / `QMT_BRIDGE_FEED_TARGET`）：
+  1. **`dual`（默认）**：双端 `legacy`，沿用老 `IPC_ORDER` + `IPC_FEED`，零变更；
+  2. **`unified_single`**：双端 `unified:u1`，单 QMT 跑 1 个 `IPC_UNIFIED(worker_id=u1, order_enabled=True)`，享有 P0–P4 有界公平调度与重行情微切片；
+  3. **`unified_split`（双 QMT 物理隔离 + 秒级降级）**：`ORDER_TARGET=unified:B` + `FEED_TARGET=unified:A`，QMT-A 跑 `IPC_UNIFIED(worker_id=A, order_enabled=False)`（零账户/零回调，纯 P3 > P4 公平调度），QMT-B 跑 `IPC_UNIFIED(worker_id=B, order_enabled=True)`（未路由的 `.u.B.feed` 以 250ms 低频退避待命）。若 A 故障，仅改 `QMT_BRIDGE_FEED_TARGET=unified:B` 重启 Bridge，B 在 `<=250ms` 内自动无缝接管行情降级为 `unified_single`；
+  4. **`hybrid`（灰度迁移）**：如 `ORDER_TARGET=legacy` + `FEED_TARGET=unified:A`，不停老 `IPC_ORDER` 即可平滑灰度迁移行情。
+- **交易单活与同 QMT 灰度规程**：任何时刻同一账户只能存在 1 个 `ipc_bridge` 实例且仅打开 1 条 `order_link`。切换 `QMT_BRIDGE_ORDER_TARGET` 须在无在途下单窗口重启 `ipc_bridge`；若将 `ORDER_TARGET` 切换至同 QMT 内已预先挂载的备用交易策略，须先停止并重启目标策略以获得干净 `boot_id` 与 `gap=False`，切流确认后及时停止退役的旧策略。
 策略参数修改后停止并重新运行。切换方案前停止同一账户原有的订单执行器。
 
 ## 2. HTTP 约定
@@ -184,7 +192,7 @@ curl.exe -G -H "Authorization: Bearer $env:QMT_BRIDGE_TOKEN" "http://127.0.0.1:7
 
 `GET /health` 返回 200 只代表成功取得状态快照。应进一步检查：
 
-- `bridge.id` 是否为目标环境，`bridge.lifecycle` 是否为 `RUNNING`。
+- `bridge.id` 是否为目标环境，`bridge.lifecycle` 是否为 `RUNNING`；`bridge.topology` 反映 7 态活跃拓扑（`disconnected` / `partial` / `dual` / `unified_single` / `unified_split` / `hybrid` / `mixed_conflict`），同时暴露脱敏 `order_target`、`feed_target`、`order_worker_id`、`feed_worker_id`。
 - `feed.ready`、`order.ready` 是否为 true。
 - 交易需要 `database_available`、`executor_owned`、`recovery_complete`、`accepting_orders` 等状态满足要求。
 - 执行权续期依赖 PostgreSQL 会话级 `pg_try_advisory_lock` 与落库 `executor_epoch` 校验；本地租约时长由 `QMT_BRIDGE_AUTHORITY_LEASE_SECONDS`（默认 `10` 秒）控制、PG 续期间隔由 `QMT_BRIDGE_AUTHORITY_CHECK_INTERVAL_SECONDS`（默认 `1` 秒）控制（强制约束 `lease >= 2 * check_interval`，启动与运行时均严格 fail-closed 校验）。每次续期的租约截止时间严格从 `check_executor()` 发起前起算，阻塞 SQL 不会延长旧授权；`/health` 的 `authority_remaining_ms` 与 `/metrics` 的 `qmt_bridge_authority_remaining_seconds` 实时反映剩余本地租约时间。
@@ -244,10 +252,13 @@ service/ipc_bridge/            # 外部服务及独立的 QMT 策略源码
 ├── qmt_runtime/              # 打包到策略，仅在 QMT 内执行
 │   ├── entrypoint.py         # 共用参数、调度、回调与停止
 │   ├── executor.py           # 共用有界内存执行器
+│   ├── unified_scheduler.py  # IPC_UNIFIED P1-P4 有界公平调度器
+│   ├── unified_executor.py   # IPC_UNIFIED 双通道单定时器运行时
 │   ├── feed/                # 行情原生调用与角色入口
-│   └── order/               # 原生适配器、查询与角色入口
+│   ├── order/               # 原生适配器、查询与角色入口
+│   └── unified/             # 统一策略微切片行情执行器与入口
 └── ipc_protocol/             # 双方共享，不依赖外部业务或 QMT 运行时
-    ├── wire.py, winpipe.py   # 消息帧与 Windows 管道
+    ├── wire.py, winpipe.py   # 消息帧、Windows 管道与 LocalNamedMutex
     ├── feed_contracts.py     # 行情纯参数校验及错误
     └── order_common.py, order_queries.py  # 订单类型、调用诊断及纯查询契约
 ```
@@ -257,7 +268,7 @@ python tools/build_ipc_strategies.py
 python tools/build_ipc_strategies.py --check
 ```
 
-生成 `strategies/ipc_feed.py` 与 `strategies/ipc_order.py`，为 GBK 单文件。
+生成 `strategies/ipc_feed.py`、`strategies/ipc_order.py` 与 `strategies/ipc_unified.py`，均为 GBK 单文件。
 生成器将固定顺序的安全源文件直接合并为可读 Python，按源文件分节；不包含源码字符串、`exec` 或模块重建。
 QMT 运行时不读取项目源文件，也不进行 HTTP、数据库或普通文件 I/O。
 文件头的 `Last modified (Asia/Shanghai)` 仅在内容改变时更新，重复构建保持原文件，`--check` 忽略时间戳。

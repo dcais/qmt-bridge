@@ -2,6 +2,7 @@
 import math
 import os
 import queue
+import re
 import threading
 import time
 import uuid
@@ -10,6 +11,79 @@ from service.ipc_bridge.ipc_protocol.winpipe import PipeEndpoint, PipeWakeEvent,
 
 
 MAX_FEED_ECHO_ACCOUNT_ID_LEN = 128
+_WORKER_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+_UNIFIED_PRIORITIES = ("p1", "p2", "p3", "p4")
+_UNIFIED_FAIRNESS_PRIORITIES = ("p2", "p3", "p4")
+_UNIFIED_SLICE_METHODS = (
+    "get_full_tick",
+    "get_market_data_ex",
+    "get_instrument_details",
+    "get_divid_factors_batch",
+    "get_weights_in_index",
+)
+
+
+def _nonneg_finite(value):
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and value >= 0
+    )
+
+
+def _sanitize_unified_scheduler(raw):
+    if not isinstance(raw, dict):
+        return None
+    sanitized = {}
+    for key in ("queue_depth", "head_age_seconds", "dispatched"):
+        mapping = raw.get(key)
+        if isinstance(mapping, dict):
+            clean = {}
+            for tier in _UNIFIED_PRIORITIES:
+                val = mapping.get(tier)
+                if _nonneg_finite(val):
+                    clean[tier] = float(val)
+            sanitized[key] = clean
+    preemptions = raw.get("preemptions")
+    if _nonneg_finite(preemptions):
+        sanitized["preemptions"] = float(preemptions)
+    grants = raw.get("fairness_grants")
+    if isinstance(grants, dict):
+        clean_grants = {}
+        for tier in _UNIFIED_FAIRNESS_PRIORITIES:
+            val = grants.get(tier)
+            if _nonneg_finite(val):
+                clean_grants[tier] = float(val)
+        sanitized["fairness_grants"] = clean_grants
+    yields = raw.get("slice_yields")
+    if isinstance(yields, dict):
+        clean_yields = {}
+        for method in _UNIFIED_SLICE_METHODS:
+            val = yields.get(method)
+            if _nonneg_finite(val):
+                clean_yields[method] = float(val)
+        sanitized["slice_yields"] = clean_yields
+    wait_map = raw.get("queue_wait_seconds")
+    if isinstance(wait_map, dict):
+        clean_wait = {}
+        for tier in _UNIFIED_PRIORITIES:
+            entry = wait_map.get(tier)
+            if not isinstance(entry, dict):
+                continue
+            buckets = entry.get("buckets")
+            total_sum = entry.get("sum")
+            if (
+                isinstance(buckets, list)
+                and len(buckets) == 7
+                and _nonneg_finite(total_sum)
+                and all(_nonneg_finite(b) for b in buckets)
+            ):
+                nums = [float(b) for b in buckets]
+                if all(nums[i] <= nums[i + 1] for i in range(6)):
+                    clean_wait[tier] = {"buckets": nums, "sum": float(total_sum)}
+        sanitized["queue_wait_seconds"] = clean_wait
+    return sanitized
 
 
 class RemoteError(Exception):
@@ -21,7 +95,8 @@ class RemoteError(Exception):
 class BridgeLink:
     def __init__(self, name, role, bridge_id, account_id=None, *, endpoint_factory=PipeEndpoint,
                  logger=None, heartbeat_timeout=2.0,
-                 max_pending=128, low_priority_max_pending=None, metrics=None):
+                 max_pending=128, low_priority_max_pending=None, metrics=None,
+                 expected_mode="legacy", expected_worker_id=None):
         if role not in ("feed", "order"):
             raise ValueError("role must be 'feed' or 'order'")
         if role == "order" and (not isinstance(account_id, str) or not account_id.strip()):
@@ -31,9 +106,18 @@ class BridgeLink:
         if low_priority_max_pending is not None:
             if type(low_priority_max_pending) is not int or not (1 <= low_priority_max_pending < max_pending):
                 raise ValueError("low_priority_max_pending must satisfy 1 <= low_priority_max_pending < max_pending")
+        if expected_mode not in ("legacy", "unified"):
+            raise ValueError("expected_mode must be 'legacy' or 'unified'")
+        if expected_mode == "unified":
+            if not isinstance(expected_worker_id, str) or not _WORKER_ID_PATTERN.fullmatch(expected_worker_id):
+                raise ValueError("expected_worker_id must be a valid worker_id when expected_mode='unified'")
+        elif expected_worker_id is not None:
+            raise ValueError("expected_worker_id must be None when expected_mode='legacy'")
         self.name, self.role = name, role
         self.bridge_id = bridge_id
         self.account_id = None if role == "feed" else account_id
+        self.expected_mode = expected_mode
+        self.expected_worker_id = expected_worker_id
         self.endpoint_factory = endpoint_factory
         self.logger = logger or (lambda *args, **kwargs: None)
         self.metrics = metrics
@@ -43,6 +127,8 @@ class BridgeLink:
         self.instance_id = uuid.uuid4().hex
         self.session_id = self.boot_id = None
         self.capabilities = {}
+        self.peer_unified_scheduler = None
+        self._session_identity = None
         self.last_heartbeat = 0
         self.peer_ready = False
         self.peer_qmt_ms = None
@@ -100,6 +186,19 @@ class BridgeLink:
     def execution_ready(self):
         return self.ready and not self.peer_gap and self._gap_pending is None
 
+    def peer_identity(self):
+        """Return thread-safe active session identity tuple for topology calculation."""
+        with self._lock:
+            if self.session_id is None:
+                return (False, None, None, None)
+            ident = self._session_identity
+            if ident is not None:
+                return (True, ident[0], ident[1], ident[2])
+            caps = self.capabilities if isinstance(self.capabilities, dict) else {}
+            if caps.get("mode") == "unified":
+                return (True, "unified", caps.get("worker_id"), caps.get("unified_id"))
+            return (True, "legacy", None, None)
+
     def metrics_snapshot(self):
         with self._lock:
             return dict(
@@ -121,6 +220,8 @@ class BridgeLink:
                 peer_qmt_ms=self.peer_qmt_ms,
                 peer_authority_ready=self.peer_authority_ready,
                 seen_count=self.peer_seen_count,
+                capabilities=dict(self.capabilities) if isinstance(self.capabilities, dict) else {},
+                unified_scheduler=self.peer_unified_scheduler,
             )
 
     def _record_call_metric(self, priority, outcome, duration_seconds):
@@ -358,6 +459,9 @@ class BridgeLink:
             self.peer_ready = False
             self.peer_qmt_ms = None
             self.peer_authority_ready = None
+            self.capabilities = {}
+            self.peer_unified_scheduler = None
+            self._session_identity = None
             self.last_heartbeat = 0
             self.last_error = reason
         if (was_connected or had_endpoint) and self.metrics is not None:
@@ -400,6 +504,35 @@ class BridgeLink:
                     or not account_ok
                     or not isinstance(frame.get("boot_id"), str) or not frame["boot_id"]):
                 raise RemoteError(503, "IPC_IDENTITY_MISMATCH", "IPC peer identity mismatch")
+            raw_caps = frame.get("capabilities")
+            if raw_caps is None:
+                caps = {}
+            elif isinstance(raw_caps, dict):
+                caps = dict(raw_caps)
+            else:
+                raise RemoteError(503, "IPC_IDENTITY_MISMATCH", "IPC peer identity mismatch")
+            if self.expected_mode == "legacy":
+                if (
+                    frame.get("worker_id") is not None
+                    or caps.get("mode") == "unified"
+                    or caps.get("worker_id") is not None
+                ):
+                    raise RemoteError(503, "IPC_IDENTITY_MISMATCH", "IPC peer identity mismatch")
+                frozen_identity = ("legacy", None, None, None)
+            else:
+                unified_id = caps.get("unified_id")
+                order_enabled = caps.get("order_enabled")
+                if (
+                    caps.get("mode") != "unified"
+                    or frame.get("worker_id") != self.expected_worker_id
+                    or caps.get("worker_id") != self.expected_worker_id
+                    or not isinstance(unified_id, str)
+                    or not (1 <= len(unified_id) <= 64)
+                    or type(order_enabled) is not bool
+                    or (self.role == "order" and order_enabled is not True)
+                ):
+                    raise RemoteError(503, "IPC_IDENTITY_MISMATCH", "IPC peer identity mismatch")
+                frozen_identity = ("unified", self.expected_worker_id, unified_id, order_enabled)
             if self._ever_connected:
                 self._mark_gap("IPC_SESSION_CHANGED")
             self._ever_connected = True
@@ -415,11 +548,18 @@ class BridgeLink:
                     if stale != self.boot_id and len(self._acked) > 16:
                         self._acked.pop(stale, None)
                         self._ack_sent.pop(stale, None)
-            self.session_id = uuid.uuid4().hex
-            self.capabilities = frame.get("capabilities", {})
-            self._endpoint.send(dict(type="welcome", protocol=1, role=self.role,
+            with self._lock:
+                self.session_id = uuid.uuid4().hex
+                self.capabilities = caps
+                self.peer_unified_scheduler = None
+                self._session_identity = frozen_identity
+            welcome = dict(type="welcome", protocol=1, role=self.role,
                 bridge_id=self.bridge_id, account_id=welcome_account,
-                bridge_instance_id=self.instance_id, session_id=self.session_id))
+                bridge_instance_id=self.instance_id, session_id=self.session_id)
+            if self.expected_mode == "unified":
+                welcome["target_mode"] = "unified"
+                welcome["worker_id"] = self.expected_worker_id
+            self._endpoint.send(welcome)
             return
         if (not self.session_id or frame.get("session_id") != self.session_id
                 or frame.get("boot_id") != self.boot_id):
@@ -441,7 +581,27 @@ class BridgeLink:
                     and qmt_ms >= 0
                 ):
                     self.peer_qmt_ms = float(qmt_ms)
-                self.capabilities = frame.get("capabilities", self.capabilities)
+                hb_caps = frame.get("capabilities")
+                ident = self._session_identity
+                # v3-Nit-4: protect frozen handshake identity against malformed/tampered heartbeats.
+                if isinstance(hb_caps, dict):
+                    if ident is not None and ident[0] == "unified":
+                        if (
+                            hb_caps.get("mode") == "unified"
+                            and hb_caps.get("worker_id") == ident[1]
+                            and hb_caps.get("unified_id") == ident[2]
+                            and hb_caps.get("order_enabled") is ident[3]
+                        ):
+                            self.capabilities = dict(hb_caps)
+                    elif ident is not None and ident[0] == "legacy":
+                        if hb_caps.get("mode") != "unified" and hb_caps.get("worker_id") is None:
+                            self.capabilities = dict(hb_caps)
+                    else:
+                        self.capabilities = dict(hb_caps)
+                if ident is not None and ident[0] == "unified" and "unified_scheduler" in frame:
+                    parsed_sched = _sanitize_unified_scheduler(frame.get("unified_scheduler"))
+                    if parsed_sched is not None:
+                        self.peer_unified_scheduler = parsed_sched
                 self.last_error = None
             if frame.get("gap") and not self.gap:
                 self._mark_gap("QMT_EVENT_GAP")

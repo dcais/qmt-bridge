@@ -40,14 +40,20 @@ class BridgeHost:
         self.on_authority_lost = on_authority_lost
         self.logger = AsyncOrderLogger(config.log_directory)
         self.metrics = BridgeMetrics(host=self)
+        feed_mode, feed_worker_id = config.target_for("feed")
+        order_mode, order_worker_id = config.target_for("order")
         self.feed_link = BridgeLink(config.pipe_name("feed"), "feed", config.bridge_id,
                                     None, logger=self.log,
                                     low_priority_max_pending=None,
-                                    metrics=self.metrics)
+                                    metrics=self.metrics,
+                                    expected_mode=feed_mode,
+                                    expected_worker_id=feed_worker_id)
         self.order_link = BridgeLink(config.pipe_name("order"), "order", config.bridge_id,
                                      config.account_id, logger=self.log,
                                      low_priority_max_pending=config.order_ipc_read_max_in_flight,
-                                     metrics=self.metrics)
+                                     metrics=self.metrics,
+                                     expected_mode=order_mode,
+                                     expected_worker_id=order_worker_id)
         settings = dict(
             config.settings,
             request_timeout_seconds=config.request_timeout,
@@ -119,15 +125,48 @@ class BridgeHost:
         self.logger.request_stop()
         self.logger.join(2)
 
+    def topology_state(self):
+        """Return (topology, unified_mode, topology_conflict) across 7 mutually-exclusive states."""
+        ord_ident = self.order_link.peer_identity()
+        feed_ident = self.feed_link.peer_identity()
+        ord_conn, ord_mode, ord_wid, ord_uid = ord_ident
+        feed_conn, feed_mode, feed_wid, feed_uid = feed_ident
+        if not ord_conn and not feed_conn:
+            return "disconnected", 0, 0
+        if ord_conn != feed_conn:
+            return "partial", 0, 0
+        if ord_mode == "legacy" and feed_mode == "legacy":
+            return "dual", 0, 0
+        if ord_mode == "unified" and feed_mode == "unified":
+            if ord_wid == feed_wid and ord_uid == feed_uid:
+                return "unified_single", 1, 0
+            if ord_wid != feed_wid and ord_uid != feed_uid:
+                return "unified_split", 1, 0
+            return "mixed_conflict", 0, 1
+        expected_ord_mode, _ = self.config.target_for("order")
+        expected_feed_mode, _ = self.config.target_for("feed")
+        if ord_mode == expected_ord_mode and feed_mode == expected_feed_mode:
+            return "hybrid", 1, 0
+        return "mixed_conflict", 0, 1
+
     def health(self):
         result = self.order.health()
+        topology, _, _ = self.topology_state()
+        _, order_worker_id = self.config.target_for("order")
+        _, feed_worker_id = self.config.target_for("feed")
         result.update(http_running=self.lifecycle == "RUNNING",
                       http_lifecycle=self.lifecycle, instance_id=self.instance_id,
                       account_id=self.config.account_id, schedule_settings=self.config.settings,
                       logging=self.logger.health(), feed=self.feed_link.health(),
                       order=self.order_link.health(), executors=self.executors.health(),
                       bridge={"id": self.config.bridge_id,
-                      "instance_id": self.instance_id, "lifecycle": self.lifecycle})
+                              "instance_id": self.instance_id,
+                              "lifecycle": self.lifecycle,
+                              "topology": topology,
+                              "order_target": self.config.order_target,
+                              "feed_target": self.config.feed_target,
+                              "order_worker_id": order_worker_id,
+                              "feed_worker_id": feed_worker_id})
         return result
 
     def handle(self, method, params, verb):

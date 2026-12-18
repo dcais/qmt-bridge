@@ -26,6 +26,19 @@ ENCODING = re.compile(r'^[ \t]*#.*?coding[:=][ \t]*[-\w.]+.*(?:\n|$)', re.MULTIL
 
 
 def modules(role):
+    if role == 'unified':
+        return (
+            COMMON
+            + ROLE['feed']
+            + ROLE['order']
+            + (
+                'service/ipc_bridge/qmt_runtime/unified_scheduler',
+                'service/ipc_bridge/qmt_runtime/unified_executor',
+                'service/ipc_bridge/qmt_runtime/entrypoint',
+                'service/ipc_bridge/qmt_runtime/order/entrypoint',
+                'service/ipc_bridge/qmt_runtime/unified/entrypoint',
+            )
+        )
     return COMMON + ROLE[role] + ('service/ipc_bridge/qmt_runtime/entrypoint',
                                 'service/ipc_bridge/qmt_runtime/' + role + '/entrypoint')
 
@@ -96,6 +109,13 @@ def render(role, timestamp='2000-01-01 00:00:00'):
     sections.append('def init(ContextInfo):\n    start_{0}(ContextInfo, globals())\n'.format(role))
     if role == 'feed':
         params_doc = '# Parameters: bridge_id="default", pipe_name optional (account_id unused),\n'
+    elif role == 'unified':
+        params_doc = (
+            '# Parameters: bridge_id="default", worker_id="u1", order_enabled=True, '
+            'account_id="66027616" (ignored when order_enabled=False),\n'
+            '# order_pipe_name optional, feed_pipe_name optional (do not set pipe_name), '
+            'allow_unified_download=False,\n'
+        )
     else:
         params_doc = '# Parameters: bridge_id="default", account_id="66027616", pipe_name optional,\n'
     generated = ('# -*- coding: gbk -*-\n# Last modified (Asia/Shanghai): {0}\n'
@@ -154,7 +174,10 @@ def check_bindings(tree, module, bindings):
 
 
 def normalized(content):
-    return TIMESTAMP.sub('# Last modified (Asia/Shanghai): <ignored>', content)
+    return TIMESTAMP.sub(
+        '# Last modified (Asia/Shanghai): <ignored>',
+        content.replace('\r\n', '\n'),
+    )
 
 
 def main(argv=None):
@@ -164,7 +187,7 @@ def main(argv=None):
     timestamp = dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).strftime('%Y-%m-%d %H:%M:%S')
     stale = False
     try:
-        for role in ('feed', 'order'):
+        for role in ('feed', 'order', 'unified'):
             output = ROOT / 'strategies' / ('ipc_' + role + '.py')
             expected = render(role, timestamp)
             current = output.read_bytes().decode('gbk') if output.is_file() else None

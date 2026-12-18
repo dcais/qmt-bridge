@@ -12,6 +12,23 @@ from .order.background import (
 )
 
 
+_WORKER_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+
+
+def parse_ipc_target(raw, env_name="QMT_BRIDGE_TARGET"):
+    if not isinstance(raw, str):
+        raise ValueError(f"{env_name} must be 'legacy' or 'unified:<worker_id>'")
+    if raw != raw.strip():
+        raise ValueError(f"{env_name} must not contain leading or trailing whitespace")
+    if raw == "legacy":
+        return "legacy", None
+    if raw.startswith("unified:"):
+        worker_id = raw[len("unified:"):]
+        if _WORKER_ID_RE.fullmatch(worker_id):
+            return "unified", worker_id
+    raise ValueError(f"{env_name} must be 'legacy' or 'unified:<worker_id>'")
+
+
 @dataclass(frozen=True)
 class Config:
     host: str = "127.0.0.1"
@@ -39,6 +56,8 @@ class Config:
     metrics_token: str | None = field(default=None, repr=False)
     authority_lease_seconds: float = DEFAULT_AUTHORITY_LEASE_SECONDS
     authority_check_interval_seconds: float = DEFAULT_AUTHORITY_CHECK_INTERVAL_SECONDS
+    order_target: str = "legacy"
+    feed_target: str = "legacy"
 
     def __post_init__(self):
         lane_specs = (
@@ -75,11 +94,32 @@ class Config:
         )
         object.__setattr__(self, "authority_lease_seconds", lease_seconds)
         object.__setattr__(self, "authority_check_interval_seconds", check_interval_seconds)
+        order_mode, order_wid = parse_ipc_target(self.order_target, "QMT_BRIDGE_ORDER_TARGET")
+        feed_mode, feed_wid = parse_ipc_target(self.feed_target, "QMT_BRIDGE_FEED_TARGET")
+        # v3-Nit-3: reject case-only worker_id collisions across order/feed targets.
+        if (
+            order_mode == "unified"
+            and feed_mode == "unified"
+            and order_wid != feed_wid
+            and order_wid.lower() == feed_wid.lower()
+        ):
+            raise ValueError(
+                "QMT_BRIDGE_ORDER_TARGET and QMT_BRIDGE_FEED_TARGET worker_id must not differ only by case"
+            )
 
-    def pipe_name(self, role):
+    def target_for(self, role):
         if role not in ("feed", "order"):
             raise ValueError("invalid IPC role")
-        return "\\\\.\\pipe\\qmt-bridge.{}.{}".format(self.bridge_id, role)
+        target = self.feed_target if role == "feed" else self.order_target
+        if target == "legacy":
+            return "legacy", None
+        return "unified", target[len("unified:"):]
+
+    def pipe_name(self, role):
+        mode, worker_id = self.target_for(role)
+        if mode == "legacy":
+            return "\\\\.\\pipe\\qmt-bridge.{}.{}".format(self.bridge_id, role)
+        return "\\\\.\\pipe\\qmt-bridge.{}.u.{}.{}".format(self.bridge_id, worker_id, role)
 
     @classmethod
     def from_env(cls, environ=None, dotenv_path=".env"):
@@ -127,6 +167,23 @@ class Config:
             raise ValueError("QMT_BRIDGE_ACCOUNT_ID must be a nonempty string")
         if "QMT_BRIDGE_PG_SCHEMA" in values:
             raise ValueError("database schema is fixed to qmt_order")
+        for unsupported_pipe_key in ("QMT_BRIDGE_ORDER_PIPE_NAME", "QMT_BRIDGE_FEED_PIPE_NAME"):
+            if unsupported_pipe_key in values:
+                raise ValueError(
+                    f"{unsupported_pipe_key} is unsupported; use QMT_BRIDGE_ORDER_TARGET / QMT_BRIDGE_FEED_TARGET"
+                )
+
+        def ipc_target(key):
+            env_name = "QMT_BRIDGE_" + key
+            raw = values.get(env_name)
+            # v3-Nit-3: absent or empty string normalizes to "legacy"; whitespace-only is rejected.
+            if raw is None or raw == "":
+                return "legacy"
+            parse_ipc_target(raw, env_name)
+            return raw
+
+        order_target = ipc_target("ORDER_TARGET")
+        feed_target = ipc_target("FEED_TARGET")
         pg = None
         keys = ("PG_DATABASE", "PG_USER", "PG_PASSWORD")
         if any(value(key, "") for key in keys):
@@ -152,7 +209,9 @@ class Config:
         token = validate_token(value("TOKEN", None))
         metrics_token = validate_optional_token(value("METRICS_TOKEN", None))
         return cls(host=host, port=integer("PORT", 8888, 65535),
-                   bridge_id=bridge_id, account_id=account, token=token,
+                   bridge_id=bridge_id, account_id=account,
+                   order_target=order_target, feed_target=feed_target,
+                   token=token,
                    metrics_token=metrics_token, pg_config=pg,
                    request_timeout=integer("REQUEST_TIMEOUT", 10),
                    download_timeout=integer("DOWNLOAD_TIMEOUT", 120),

@@ -28,7 +28,7 @@ class BuildTests(unittest.TestCase):
     def test_embedded_strategies_are_python36_gbk_and_reproducible(self):
         import ast
         tool = load_tool("build_ipc_strategies")
-        for role in ("feed", "order"):
+        for role in ("feed", "order", "unified"):
             rendered = tool.render(role)
             self.assertEqual(rendered, tool.render(role))
             text = rendered.decode("gbk")

@@ -52,6 +52,8 @@ if os.name == "nt":
     _open = _bind(_k, "CreateFileW", W.HANDLE,
                   [W.LPCWSTR, W.DWORD, W.DWORD, W.LPVOID, W.DWORD, W.DWORD, W.HANDLE])
     _event = _bind(_k, "CreateEventW", W.HANDLE, [W.LPVOID, W.BOOL, W.BOOL, W.LPCWSTR])
+    _mutex = _bind(_k, "CreateMutexW", W.HANDLE,
+                   [ctypes.POINTER(SECURITY_ATTRIBUTES), W.BOOL, W.LPCWSTR])
     _close = _bind(_k, "CloseHandle", W.BOOL, [W.HANDLE])
     _reset = _bind(_k, "ResetEvent", W.BOOL, [W.HANDLE])
     _set_event = _bind(_k, "SetEvent", W.BOOL, [W.HANDLE])
@@ -185,6 +187,53 @@ class PipeWakeEvent(object):
                 _close(handle)
 
 
+def normalize_pipe_key(name):
+    """Strip optional \\\\.\\pipe\\ prefix case-insensitively and return lowercase simple name."""
+    if not isinstance(name, str):
+        raise ValueError("pipe name must be a local simple name")
+    prefix = "\\\\.\\pipe\\"
+    if name[:len(prefix)].lower() == prefix:
+        name = name[len(prefix):]
+    if not name or any(c in name for c in "\\/\x00"):
+        raise ValueError("pipe name must be a local simple name")
+    return name.lower()
+
+
+class LocalNamedMutex(object):
+    """Single-owner local Windows named mutex guarding a pipe name across strategies."""
+
+    def __init__(self, pipe_name):
+        if os.name != "nt":
+            raise OSError("named mutexes require Windows")
+        key = normalize_pipe_key(pipe_name)
+        self.pipe_name = pipe_name
+        self.key = key
+        self.name = "Local\\qmt-bridge.pipe." + key
+        self._handle = None
+        self._closed = False
+        sa = _security()
+        try:
+            handle = _mutex(ctypes.byref(sa), False, self.name)
+            last_error = ctypes.get_last_error()
+        finally:
+            _free(sa.lpSecurityDescriptor)
+        if not handle:
+            raise ctypes.WinError(last_error)
+        if last_error == 183:  # ERROR_ALREADY_EXISTS
+            _close(handle)
+            raise RuntimeError("CONFLICTING_IPC_STRATEGY_RUNNING: " + str(pipe_name))
+        self._handle = handle
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        handle = self._handle
+        self._handle = None
+        if handle:
+            _close(handle)
+
+
 class _Operation:
     def __init__(self):
         self.ov = OVERLAPPED()
@@ -200,8 +249,10 @@ class PipeEndpoint:
                  max_queue_bytes=128 * 1024 * 1024):
         if os.name != "nt":
             raise OSError("named pipes require Windows")
+        if not isinstance(name, str):
+            raise ValueError("pipe name must be a local simple name")
         prefix = "\\\\.\\pipe\\"
-        if name.startswith(prefix):
+        if name[:len(prefix)].lower() == prefix:
             name = name[len(prefix):]
         if not name or any(c in name for c in "\\/\x00"):
             raise ValueError("pipe name must be a local simple name")
@@ -209,6 +260,7 @@ class PipeEndpoint:
         self.server = server
         self.connected = False
         self.closed = False
+        self.last_connect_error = 0
         self.handle = None
         self.framer = Framer(max_frame_bytes)
         self.max_frame_bytes = max_frame_bytes
@@ -264,9 +316,11 @@ class PipeEndpoint:
             handle = _open(self.name, 0xC0000000, 0, None, 3, 0x40000000, None)
             if handle == ctypes.c_void_p(-1).value:
                 error = ctypes.get_last_error()
+                self.last_connect_error = error
                 if error in (2, 231):  # absent or busy: retry next poll
                     return False
                 raise OSError(error, "cannot connect to local pipe")
+            self.last_connect_error = 0
             self.handle = handle
             self.connected = True
             return True

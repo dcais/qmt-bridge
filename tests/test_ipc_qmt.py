@@ -493,7 +493,7 @@ class BundleTests(unittest.TestCase):
         spec = importlib.util.spec_from_file_location('builder', root / 'tools/build_ipc_strategies.py')
         builder = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(builder)
-        for role in ('feed', 'order'):
+        for role in ('feed', 'order', 'unified'):
             content = builder.render(role)
             self.assertEqual(builder.normalized(content.decode('gbk')),
                              builder.normalized((root / 'strategies' / ('ipc_' + role + '.py')).read_bytes().decode('gbk')))
