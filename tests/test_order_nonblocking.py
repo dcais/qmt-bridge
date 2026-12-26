@@ -159,7 +159,8 @@ class NonblockingRuntimeTests(unittest.TestCase):
         runtime.adapter.snapshot.side_effect = lambda value: None
         runtime.tick()
         self.assertTrue(failed.wait(1))
-        self.assertFalse(background.db_ready)
+        self.wait(lambda: not background.db_ready)
+        self.assertFalse(background.authorized())
         self.assertEqual(runtime.adapter.submit.call_count, 1)
         # 原结果在后台局部保留；队列已出队不代表持久化成功。
         runtime.stop()

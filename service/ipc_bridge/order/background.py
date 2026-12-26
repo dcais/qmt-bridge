@@ -90,6 +90,7 @@ class OrderBackground(object):
         self.capacity = threading.BoundedSemaphore(128)
         self.grant = None
         self.db_ready = False
+        self._persistence_busy = False
         self.persistence_error = None
         self.authority_error = None
         self.schema_ready = threading.Event()
@@ -324,7 +325,7 @@ class OrderBackground(object):
             while r.clock() < deadline and (max_actions is None or count < max_actions):
                 kind = kinds[self.rotation]
                 self.rotation = (self.rotation + 1) % len(kinds)
-                if kind != 'query' and not self.db_ready:
+                if kind != 'query' and (self._persistence_busy or not self.db_ready):
                     empty += 1
                     if empty >= 4:
                         break
@@ -363,7 +364,7 @@ class OrderBackground(object):
                     query_kind=directive.get('query_kind'))
                 try:
                     if not r.stop_event.is_set() and (kind == 'query' or self.authorized(directive, require_database=False)):
-                        if kind != 'query' and not self.db_ready:
+                        if kind != 'query' and (self._persistence_busy or not self.db_ready):
                             self.consumed.discard(token)
                             self.queues[kind].put_nowait(directive)
                             break
@@ -466,7 +467,7 @@ class OrderBackground(object):
                         if gap['has_more']:
                             continue
                         initialized = r.initialized = True
-                        self.db_ready = True
+                        self.db_ready = not r.stop_event.is_set() and bool(self.sample.get('ready', True))
                         self._log('INFO', 'Order executor recovering', account_id=r.account_id, schema_version=self.sample.get('schema_version'))
                     if retained is None:
                         try:
@@ -477,29 +478,43 @@ class OrderBackground(object):
                             except queue.Empty:
                                 pass
                     if retained:
-                        if retained[0] == 'result':
+                        self._persistence_busy = True
+                        try:
+                            if retained[0] == 'result':
+                                self._merge(retained[1])
+                                self.capacity.release()
+                                self.consumed.discard(retained[1]['token'])
+                            else:
+                                document = r.repo.ingest_observation(retained[1][0], retained[1][1], 'callback')
+                                self._schedule_fast_reconcile(document)
+                                if document and self.logged_versions.get(document['order_id']) != document.get('version'):
+                                    self.logged_versions[document['order_id']] = document.get('version')
+                                    if len(self.logged_versions) > 1024:
+                                        self.logged_versions.pop(next(iter(self.logged_versions)))
+                                    identifiers = observation_identifiers(retained[1][0], retained[1][1])
+                                    self._log('INFO', 'QMT callback recorded', order_id=document['order_id'],
+                                              client_order_id=document.get('client_order_id'), order_version=document.get('version'),
+                                              qmt_order_id=identifiers.get('qmt_order_id'), qmt_task_id=identifiers.get('qmt_task_id'))
+                        except _ContinueMerge:
+                            self._persistence_busy = False
+                            raise
+                        except BaseException:
+                            # Mark db_ready=False BEFORE releasing _persistence_busy so tick()
+                            # and authorized() fail closed with zero race window.
                             self.db_ready = False
-                            self._merge(retained[1])
-                            self.capacity.release()
-                            self.consumed.discard(retained[1]['token'])
-                        else:
-                            self.db_ready = False
-                            document = r.repo.ingest_observation(retained[1][0], retained[1][1], 'callback')
-                            self._schedule_fast_reconcile(document)
-                            if document and self.logged_versions.get(document['order_id']) != document.get('version'):
-                                self.logged_versions[document['order_id']] = document.get('version')
-                                if len(self.logged_versions) > 1024:
-                                    self.logged_versions.pop(next(iter(self.logged_versions)))
-                                identifiers = observation_identifiers(retained[1][0], retained[1][1])
-                                self._log('INFO', 'QMT callback recorded', order_id=document['order_id'],
-                                          client_order_id=document.get('client_order_id'), order_version=document.get('version'),
-                                          qmt_order_id=identifiers.get('qmt_order_id'), qmt_task_id=identifiers.get('qmt_task_id'))
-                        if retained[0] == 'observation' and len(retained[1]) > 2:
-                            retained[1][2].set()  # ACK only after ingest_observation committed.
+                            self._persistence_busy = False
+                            raise
                         was_result = retained[0] == 'result'
+                        ack = retained[1][2] if retained[0] == 'observation' and len(retained[1]) > 2 else None
                         retained = None
-                        self.db_ready = initialized
-                        if was_result:
+                        if self.persistence_error is None:
+                            self.db_ready = initialized and not r.stop_event.is_set() and bool(self.sample.get('ready', True))
+                        elif r.stop_event.is_set():
+                            self.db_ready = False
+                        self._persistence_busy = False
+                        if ack is not None:
+                            ack.set()  # ACK only after ingest_observation committed.
+                        if was_result and self.persistence_error is None:
                             continue
                     if not r.stop_event.is_set() and initialized:
                         self.wake_event.clear()
@@ -515,8 +530,10 @@ class OrderBackground(object):
                         wait_s = min(.25, max(.01, min(next_due, next_health) - now))
                         self.wake_event.wait(wait_s)
                 except _ContinueMerge:
-                    self.db_ready = True
-                    if not r.stop_event.is_set():
+                    if r.stop_event.is_set():
+                        self.db_ready = False
+                    elif self.persistence_error is None:
+                        self.db_ready = initialized and not r.stop_event.is_set() and bool(self.sample.get('ready', True))
                         try:
                             self._service()
                         except Exception as exc:
@@ -535,6 +552,7 @@ class OrderBackground(object):
                     time.sleep(.05)
         finally:
             self.db_ready = False
+            self._persistence_busy = False
             self.authority_stop.set()
             self.authority_done.wait()
             if r.local_lock:
@@ -570,8 +588,8 @@ class OrderBackground(object):
             self._dispatch()
         if self.persistence_error is not None or r.clock() - self.last_sample >= 1:
             self.sample = r.repo.health()
-            self.db_ready = True
             self.persistence_error = None
+            self.db_ready = not r.stop_event.is_set() and bool(self.sample.get('ready', True))
             self.sampled_at = iso_datetime()
             self.last_sample = r.clock()
 
