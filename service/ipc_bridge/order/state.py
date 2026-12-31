@@ -43,7 +43,7 @@ def state_status(value, mapping):
 
 def observation_identifiers(kind, raw):
     market = state_value(raw, 'market', 'm_strExchangeID')
-    market = {'SSE': 'SH', 'SZSE': 'SZ', 'SHSE': 'SH'}.get(str(market).upper(), market)
+    market = {'SSE': 'SH', 'SZSE': 'SZ', 'SHSE': 'SH', 'BSE': 'BJ', 'BJSE': 'BJ'}.get(str(market).upper(), market)
     if isinstance(market, (str, int)) and not isinstance(market, bool):
         market = str(market)
     symbol = state_value(raw, 'symbol', 'm_strInstrumentID', 'm_stockCode')
@@ -98,6 +98,40 @@ def state_item(doc, identifiers):
     return candidates[0] if len(candidates) == 1 else None
 
 
+def _state_positive_multiplier(spec, key):
+    if key not in spec:
+        return 1
+    value = spec.get(key)
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        return 0
+    return value
+
+
+def state_item_unit_spec(doc, item=None):
+    spec = (item or {}).get('unit_spec') or (doc or {}).get('unit_spec')
+    if isinstance(spec, dict):
+        return {
+            'instrument_kind': spec.get('instrument_kind'),
+            'external_unit': spec.get('external_unit'),
+            'broker_submit_unit': spec.get('broker_submit_unit'),
+            'submit_divisor': _state_positive_multiplier(spec, 'submit_divisor'),
+            'order_report_multiplier': _state_positive_multiplier(spec, 'order_report_multiplier'),
+            'deal_report_multiplier': _state_positive_multiplier(spec, 'deal_report_multiplier'),
+            'deal_price_amount_multiplier': _state_positive_multiplier(spec, 'deal_price_amount_multiplier'),
+            'position_multiplier': _state_positive_multiplier(spec, 'position_multiplier'),
+        }
+    return {
+        'instrument_kind': (item or {}).get('instrument_kind') or (doc or {}).get('instrument_kind'),
+        'external_unit': (item or {}).get('quantity_unit') or (doc or {}).get('quantity_unit'),
+        'broker_submit_unit': None,
+        'submit_divisor': 1,
+        'order_report_multiplier': 1,
+        'deal_report_multiplier': 1,
+        'deal_price_amount_multiplier': 1,
+        'position_multiplier': 1,
+    }
+
+
 def state_amount_equivalent(left, right):
     """Allow at most 0.001 yuan of absolute observation noise, without rounding entries."""
     try:
@@ -136,20 +170,31 @@ def state_fill_cent_precision(doc, previous, raw, source):
             or ids['qmt_task_id'] != known['qmt_task_id']
             or len([row for row in doc['fills'] if row['fill_key'] == previous['fill_key']]) != 1):
         return False
+    item = next((entry for entry in doc.get('items', ()) if entry.get('item_id') == previous.get('item_id')), None)
+    if item is None:
+        item = state_item(doc, ids)
+    spec = state_item_unit_spec(doc, item)
+    deal_mult = Decimal(spec['deal_report_multiplier'])
+    amt_mult = Decimal(spec['deal_price_amount_multiplier'])
+    previous_qty = previous.get('quantity')
+    if (deal_mult <= 0 or amt_mult <= 0
+            or isinstance(previous_qty, bool) or not isinstance(previous_qty, int)):
+        return False
     callback, query = (known_raw, raw) if source == 'query' else (raw, known_raw)
     callback_amount = state_nonnegative_decimal(state_value(callback, 'amount', 'filled_amount', 'm_dTradeAmount'))
     query_amount = state_nonnegative_decimal(state_value(query, 'amount', 'filled_amount', 'm_dTradeAmount'))
     price = state_nonnegative_decimal(callback.get('m_dPrice'))
-    quantity = state_nonnegative_decimal(state_value(callback, 'quantity', 'filled_quantity', 'm_nVolume'))
-    if (None in (callback_amount, query_amount, price, quantity) or price <= 0 or quantity <= 0
-            or quantity != quantity.to_integral_value() or quantity != previous['quantity']
+    raw_qty = state_nonnegative_decimal(state_value(callback, 'quantity', 'filled_quantity', 'm_nVolume'))
+    if (None in (callback_amount, query_amount, price, raw_qty) or price <= 0 or raw_qty <= 0
+            or raw_qty != raw_qty.to_integral_value()
+            or raw_qty * deal_mult != Decimal(previous_qty)
             or state_nonnegative_decimal(query.get('m_dPrice')) != price
-            or state_nonnegative_decimal(state_value(query, 'quantity', 'filled_quantity', 'm_nVolume')) != quantity):
+            or state_nonnegative_decimal(state_value(query, 'quantity', 'filled_quantity', 'm_nVolume')) != raw_qty):
         return False
     try:
         return (query_amount == query_amount.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
                 and callback_amount.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP) == query_amount
-                and state_float_representation_equal(callback_amount, price * quantity))
+                and state_float_representation_equal(callback_amount, price * raw_qty * amt_mult))
     except InvalidOperation:
         return False
 
@@ -262,7 +307,7 @@ def state_native_order_references(row):
             state_id(row.get('native_order_ref') or raw.get('m_strOrderRef')))
 
 
-def state_order_rounded_avg_price_replay(doc, row, raw):
+def state_order_rounded_avg_price_replay(doc, row, raw, order_mult=None):
     """Prove a multi-fill FILLED order snapshot only rounded avg price and recomputed trade amount."""
     if not isinstance(row, dict) or not isinstance(raw, dict):
         return False
@@ -276,6 +321,11 @@ def state_order_rounded_avg_price_replay(doc, row, raw):
     market = row.get('market')
     item_id = row.get('item_id')
     if not (qmt_order_id and trading_day and market and item_id):
+        return False
+    if order_mult is None:
+        item = next((entry for entry in doc.get('items', ()) if entry.get('item_id') == item_id), None)
+        order_mult = state_item_unit_spec(doc, item)['order_report_multiplier']
+    if isinstance(order_mult, bool) or not isinstance(order_mult, int) or order_mult <= 0:
         return False
     order_fills = [
         fill for fill in doc.get('fills', ())
@@ -304,7 +354,8 @@ def state_order_rounded_avg_price_replay(doc, row, raw):
             or incoming_vol != incoming_vol.to_integral_value()
             or incoming_qty != incoming_qty.to_integral_value()
             or fill_vol <= 0
-            or not (fill_vol == row_qty == row_filled == int(incoming_vol) == int(incoming_qty))):
+            or not (fill_vol == row_qty == row_filled
+                    == int(incoming_vol) * order_mult == int(incoming_qty) * order_mult)):
         return False
     known_raw = row.get('raw')
     if not isinstance(known_raw, dict) or not known_raw:
@@ -384,7 +435,10 @@ def state_equivalent_query_order(doc, row, raw, source):
         ignored.update(('m_nTaskId', 'm_strRemark', 'm_strSource', 'm_strOrderStrategyType', 'm_strXTTrade'))
     amounts = {'amount', 'filled_amount', 'm_dTradeAmount'}
     float_prices = {'m_dTradedPrice', 'm_dPrice', 'm_dLimitPrice'}
-    rounded_avg_replay = state_order_rounded_avg_price_replay(doc, row, raw)
+    order_mult = state_item_unit_spec(doc, item)['order_report_multiplier']
+    if order_mult <= 0:
+        return False
+    rounded_avg_replay = state_order_rounded_avg_price_replay(doc, row, raw, order_mult=order_mult)
     for key in set(raw) | set(known_raw):
         if key in ignored:
             continue
@@ -411,8 +465,8 @@ def state_equivalent_query_order(doc, row, raw, source):
                 ('amount', 'filled_amount', 'm_dTradeAmount'))
     if any(state_value(raw, *keys) is None or state_value(known_raw, *keys) is None for keys in required):
         return False
-    return (row.get('quantity') == state_number(raw, 'quantity', 'm_nVolumeTotalOriginal')
-            and row.get('filled_quantity') == state_number(raw, 'filled_quantity', 'm_nVolumeTraded')
+    return (row.get('quantity') == state_number(raw, 'quantity', 'm_nVolumeTotalOriginal') * order_mult
+            and row.get('filled_quantity') == state_number(raw, 'filled_quantity', 'm_nVolumeTraded') * order_mult
             and row.get('status') == state_status(state_value(raw, 'status', 'execution_status', 'm_nOrderStatus'),
                                                  state_ORDER_STATUS))
 
@@ -500,8 +554,15 @@ def resolve_missing_order_evidence(doc):
             remaining.append(evidence)
             continue
         row = candidates[0]
+        item = next((entry for entry in doc.get('items', ()) if entry.get('item_id') == row.get('item_id')), None)
+        if item is None:
+            item = state_item(doc, ids)
+        order_mult = state_item_unit_spec(doc, item)['order_report_multiplier']
+        if order_mult <= 0:
+            remaining.append(evidence)
+            continue
         # 旧回报可能带有查询尚未覆盖的累计成交；不能静默丢失该事实。
-        cumulative = max(state_number(raw, 'm_nVolumeTraded'), state_number(raw, 'filled_quantity'))
+        cumulative = max(state_number(raw, 'm_nVolumeTraded'), state_number(raw, 'filled_quantity')) * order_mult
         if cumulative > row.get('filled_quantity', 0):
             remaining.append(evidence)
             continue
@@ -541,18 +602,25 @@ def apply_observation(doc, kind, raw, source, observed_at=None):
             state_evidence(doc, kind, raw, source, 'MISSING_FILL_IDENTITY_OR_ITEM', stamp)
         else:
             previous = next((row for row in doc['fills'] if row['fill_key'] == key), None)
-            quantity = state_number(raw, 'quantity', 'filled_quantity', 'm_nVolume')
+            spec = state_item_unit_spec(doc, item)
+            deal_mult = spec['deal_report_multiplier']
+            raw_quantity = state_number(raw, 'quantity', 'filled_quantity', 'm_nVolume')
+            quantity = raw_quantity * deal_mult
             amount = state_value(raw, 'amount', 'filled_amount', 'm_dTradeAmount')
             try:
                 amount = Decimal(str(amount))
                 valid_amount = amount.is_finite() and amount >= 0
             except (InvalidOperation, ValueError):
                 valid_amount = False
-            if not valid_amount or quantity <= 0:
+            if not valid_amount or raw_quantity <= 0 or deal_mult <= 0:
                 state_evidence(doc, kind, raw, source, 'MISSING_FILL_ECONOMICS', stamp)
             elif previous is None:
                 record = dict(ids, fill_key=key, item_id=item['item_id'], quantity=quantity,
                               amount=str(Decimal(str(amount))), raw=copy_json(raw), source=source, observed_at=stamp)
+                if deal_mult != 1 or item.get('instrument_kind') == 'CB' or doc.get('instrument_kind') == 'CB':
+                    record['raw_quantity'] = raw_quantity
+                    record['quantity_unit'] = spec.get('external_unit') or 'BOND'
+                    record['broker_unit_multiplier'] = deal_mult
                 record.update(new_record_metadata())
                 doc['fills'].append(record)
                 doc['submission_status'] = 'CONFIRMED'
@@ -617,10 +685,21 @@ def apply_observation(doc, kind, raw, source, observed_at=None):
                     elif native_ref and native_order_ref:
                         record['native_ref'] = native_ref
                         record['native_order_ref'] = native_order_ref
-                    record['quantity'] = max(record.get('quantity', 0), state_number(raw, 'quantity', 'm_nVolumeTotalOriginal'))
-                    record['filled_quantity'] = max(record.get('filled_quantity', 0), state_number(raw, 'filled_quantity', 'm_nVolumeTraded'))
                     item = state_item(doc, record)
                     record['item_id'] = item['item_id'] if item else None
+                    order_mult = state_item_unit_spec(doc, item)['order_report_multiplier']
+                    if order_mult <= 0:
+                        state_evidence(doc, kind, raw, source, 'INVALID_UNIT_SPEC', stamp)
+                        record.clear()
+                        record.update(previous_record)
+                        if not matching:
+                            collection.pop()
+                        recompute_order(doc)
+                        return doc != before
+                    record['quantity'] = max(record.get('quantity', 0),
+                                             state_number(raw, 'quantity', 'm_nVolumeTotalOriginal') * order_mult)
+                    record['filled_quantity'] = max(record.get('filled_quantity', 0),
+                                                    state_number(raw, 'filled_quantity', 'm_nVolumeTraded') * order_mult)
                     if not item:
                         state_evidence(doc, kind, raw, source, 'MISSING_ITEM_MAPPING', stamp)
                     if str(raw.get('m_nOrderSubmitStatus')) == '53' and not record['terminal']:

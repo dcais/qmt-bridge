@@ -7,7 +7,16 @@ import math
 import sys
 from decimal import Decimal, InvalidOperation
 
-from service.ipc_bridge.ipc_protocol.order_common import OrderError, parse_timestamp
+from service.ipc_bridge.ipc_protocol.order_common import (
+    BROKER_UNIT_SPECS,
+    CB_EXCLUDED_PREFIXES,
+    CB_SUPPORTED_PREFIXES,
+    ETF_SUPPORTED_PREFIXES,
+    OrderError,
+    STOCK_SUPPORTED_PREFIXES,
+    classify_instrument_kind,
+    parse_timestamp,
+)
 
 
 _contracts_symbol = re.compile(r"^[0-9]{6}\.(SH|SZ|BJ)$")
@@ -15,17 +24,16 @@ _contracts_quote = {"LATEST": 5, "OWN_BEST": 13, "OPPONENT_BEST": 14, "FAR_LIMIT
 _contracts_market = {"SH": ("BEST5_IOC", "BEST5_TO_LIMIT", "OPPONENT_BEST", "OWN_BEST"),
                      "SZ": ("BEST5_IOC", "OPPONENT_BEST", "OWN_BEST", "IOC", "FOK"),
                      "BJ": ("BEST5_IOC", "BEST5_TO_LIMIT", "OPPONENT_BEST", "OWN_BEST")}
-_contracts_stock_prefixes = {"SH": ("600", "601", "603", "605", "688"),
-                             "SZ": ("000", "001", "002", "003", "300", "301"),
-                             "BJ": ("430", "830", "831", "832", "833", "834", "835",
-                                    "836", "837", "838", "839", "870", "871", "872",
-                                    "873", "874", "875", "876", "877", "878", "879",
-                                    "880", "920")}
-_contracts_etf_prefixes = {"SH": ("510", "511", "512", "513", "514", "515",
-                                   "516", "517", "518", "519", "520", "521",
-                                   "522", "523", "524", "525", "526", "527",
-                                   "528", "529", "560", "561", "562", "563",
-                                   "588", "589"), "SZ": ("159",), "BJ": ()}
+_contracts_stock_prefixes = STOCK_SUPPORTED_PREFIXES
+_contracts_etf_prefixes = ETF_SUPPORTED_PREFIXES
+_contracts_cb_prefixes = CB_SUPPORTED_PREFIXES
+_contracts_cb_excluded_prefixes = CB_EXCLUDED_PREFIXES
+CB_PRICE_TICK = Decimal("0.001")
+CB_BUY_QUANTITY_STEP = 10
+CB_SELL_QUANTITY_STEP = 10
+CB_SELL_ODD_LOT_SUPPORTED = False
+CB_MAX_SINGLE_ORDER_QUANTITY = 100000
+CB_PHASE0_BROKER_VERIFIED = False
 _contracts_max_qmt_int = 2147483647
 _contracts_max_qmt_float = Decimal(str(sys.float_info.max))
 MAX_BASKET_ITEMS = 200
@@ -134,23 +142,42 @@ def _contracts_decimal(value, field, allow_zero=False):
 
 
 def _contracts_instrument_kind(symbol):
-    code, exchange = symbol.split(".")
-    if code == "000000":
-        return None
-    if code.startswith(_contracts_stock_prefixes[exchange]):
-        return "STOCK"
-    if code.startswith(_contracts_etf_prefixes[exchange]):
-        return "ETF"
-    if symbol in LOF_SYMBOLS:
-        return "LOF"
-    return None
+    return classify_instrument_kind(symbol, LOF_SYMBOLS)
+
+
+def _contracts_validate_cb_price(canonical_price, field):
+    number = Decimal(canonical_price)
+    try:
+        valid = number == number.quantize(CB_PRICE_TICK)
+    except InvalidOperation:
+        valid = "." not in canonical_price or len(canonical_price.split(".", 1)[1]) <= 3
+    if not valid:
+        _contracts_error(field, "convertible bond price must be a multiple of 0.001", 422)
+
+
+def _contracts_validate_cb_quantity(quantity, side, field):
+    step = CB_BUY_QUANTITY_STEP if side == "BUY" else CB_SELL_QUANTITY_STEP
+    if quantity > CB_MAX_SINGLE_ORDER_QUANTITY:
+        _contracts_error(
+            field,
+            "convertible bond quantity must be at most {0} bonds".format(CB_MAX_SINGLE_ORDER_QUANTITY),
+            422,
+        )
+    if side == "SELL" and CB_SELL_ODD_LOT_SUPPORTED and quantity < step:
+        return
+    if quantity < step or quantity % step != 0:
+        _contracts_error(
+            field,
+            "convertible bond {0} quantity must be a positive multiple of {1} bonds".format(side.lower(), step),
+            422,
+        )
 
 
 def _contracts_symbol_value(value, field):
     if not isinstance(value, str) or not _contracts_symbol.match(value):
         _contracts_error(field, "use six digits and .SH/.SZ/.BJ")
     if _contracts_instrument_kind(value) is None:
-        _contracts_error(field, "outside supported A-share/ETF ranges or LOF catalog", 422)
+        _contracts_error(field, "outside supported A-share/ETF/CB ranges or LOF catalog", 422)
     return value
 
 
@@ -286,10 +313,12 @@ def normalize_order(payload, account_id):
         result["submit_before"] = parse_timestamp(payload["submit_before"]).isoformat()
     if "strategy_id" in payload:
         result["strategy_id"] = _contracts_string(payload["strategy_id"], "strategy_id")
+    single_kind = None
     if result["order_type"] == "SINGLE":
         _contracts_keys(payload, tuple(set(common) | {"symbol", "side", "quantity", "amount"}),
                         ("symbol", "side"), "single order")
         result["symbol"] = _contracts_symbol_value(payload["symbol"], "symbol")
+        single_kind = _contracts_instrument_kind(result["symbol"])
         result["side"] = _contracts_enum(payload["side"], ("BUY", "SELL"), "side")
         if ("quantity" in payload) == ("amount" in payload):
             _contracts_error("single order", "specify exactly one of quantity or amount")
@@ -297,10 +326,17 @@ def normalize_order(payload, account_id):
             _contracts_error("sizing_type", "must match quantity or amount")
         if "quantity" in payload:
             result["quantity"] = _contracts_positive_int(payload["quantity"], "quantity")
+            if single_kind == "CB":
+                _contracts_validate_cb_quantity(result["quantity"], result["side"], "quantity")
         else:
-            if _contracts_instrument_kind(result["symbol"]) in ("ETF", "LOF"):
-                _contracts_error("amount", "ETF/LOF amount orders are unsupported", 422)
+            if single_kind != "STOCK":
+                _contracts_error("amount", "amount orders are supported for STOCK only", 422)
             result["amount"] = _contracts_decimal(payload["amount"], "amount")
+        if single_kind == "CB":
+            if mode != "DIRECT":
+                _contracts_error("execution", "convertible bonds support DIRECT execution only", 422)
+            if result["price_type"] != "LIMIT":
+                _contracts_error("price_type", "convertible bonds support LIMIT price_type only", 422)
     else:
         _contracts_keys(payload, tuple(set(common) | {"items"}), ("items",), "basket order")
         if result["sizing_type"] != "QUANTITY":
@@ -319,6 +355,8 @@ def normalize_order(payload, account_id):
                       "symbol": _contracts_symbol_value(item["symbol"], "symbol"),
                       "side": _contracts_enum(item["side"], ("BUY", "SELL"), "side"),
                       "quantity": _contracts_positive_int(item["quantity"], "quantity")}
+            if _contracts_instrument_kind(member["symbol"]) == "CB":
+                _contracts_error("items", "convertible bonds are not supported in BASKET orders", 422)
             pair = (member["symbol"], member["side"])
             if member["item_id"] in seen_ids or pair in seen_pairs:
                 _contracts_error("items", "duplicate item_id or symbol/side")
@@ -334,6 +372,8 @@ def normalize_order(payload, account_id):
         if "limit_price" not in payload:
             _contracts_error("limit_price", "required")
         result["limit_price"] = _contracts_decimal(payload["limit_price"], "limit_price")
+        if single_kind == "CB":
+            _contracts_validate_cb_price(result["limit_price"], "limit_price")
     elif price_type == "QUOTE":
         if any(key in payload for key in ("limit_price", "market_type", "protection_price")):
             _contracts_error("price_type", "QUOTE has no limit or market fields")
@@ -377,11 +417,24 @@ def normalize_cancel(payload, account_id):
 
 
 def capabilities():
+    broker_unit_mapping = {
+        exchange: {
+            "submit_unit": spec["broker_submit_unit"],
+            "submit_divisor": spec["submit_divisor"],
+            "order_report_multiplier": spec["order_report_multiplier"],
+            "deal_report_multiplier": spec["deal_report_multiplier"],
+            "deal_price_amount_multiplier": spec["deal_price_amount_multiplier"],
+            "position_multiplier": spec["position_multiplier"],
+        }
+        for (kind, exchange), spec in BROKER_UNIT_SPECS.items()
+        if kind == "CB"
+    }
     return {"order_types": ["SINGLE", "BASKET"], "sides": ["BUY", "SELL"],
             "sizing_types": {"SINGLE": ["QUANTITY", "AMOUNT"], "BASKET": ["QUANTITY"]},
             "optional_order_fields": ["strategy_id", "submit_before"],
             "supported_symbol_prefixes": {"stock": {key: list(value) for key, value in _contracts_stock_prefixes.items()},
-                                          "etf": {key: list(value) for key, value in _contracts_etf_prefixes.items()}},
+                                          "etf": {key: list(value) for key, value in _contracts_etf_prefixes.items()},
+                                          "cb": {key: list(value) for key, value in _contracts_cb_prefixes.items()}},
             "symbol_prefixes_do_not_prove_listing": True,
             "quantity_range": [1, _contracts_max_qmt_int],
             "max_basket_items": MAX_BASKET_ITEMS,
@@ -413,4 +466,30 @@ def capabilities():
                        "percent_params": ["PriceRangeRate", "SuperPriceRate", "VolumeRate"]},
             "smart": {"required": ["algorithm", "start_at", "end_at", "params"],
                       "percent_params": "QMT unit % fields use decimal [0,1]", "reserved": ["m_strCmdRemark"]},
-            "quantity_unit": "shares or ETF/LOF units; no multiplication", "amount_unit": "CNY, stocks only"}
+            "quantity_unit": "shares (STOCK), units (ETF/LOF), or bonds (CB); broker unit conversion applied internally when required",
+            "amount_unit": "CNY, stocks only",
+            "convertible_bond_v1": {
+                "contract_version": 1,
+                "supported": True,
+                "identification_mode": "PREFIX_WITH_EXCLUSIONS",
+                "supported_exchanges": [key for key, value in _contracts_cb_prefixes.items() if value],
+                "supported_prefixes": {key: list(value) for key, value in _contracts_cb_prefixes.items()},
+                "excluded_prefixes": {key: list(value) for key, value in _contracts_cb_excluded_prefixes.items()},
+                "symbol_prefixes_do_not_prove_listing": True,
+                "dynamic_catalog_refresh_required": False,
+                "external_quantity_unit": "BOND",
+                "position_quantity_unit": "BOND",
+                "fill_quantity_unit": "BOND",
+                "price_tick": str(CB_PRICE_TICK),
+                "buy_quantity_step": CB_BUY_QUANTITY_STEP,
+                "sell_quantity_step": CB_SELL_QUANTITY_STEP,
+                "sell_odd_lot_supported": CB_SELL_ODD_LOT_SUPPORTED,
+                "max_single_order_quantity": CB_MAX_SINGLE_ORDER_QUANTITY,
+                "allowed_order_types": ["SINGLE"],
+                "allowed_sizing_types": ["QUANTITY"],
+                "allowed_executions": ["DIRECT"],
+                "allowed_price_types": ["LIMIT"],
+                "positions_evidence_normalized": True,
+                "broker_unit_mapping": broker_unit_mapping,
+                "phase0_broker_verified": CB_PHASE0_BROKER_VERIFIED,
+            }}

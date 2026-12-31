@@ -73,10 +73,21 @@ class LofOrderTests(unittest.TestCase):
                 self.assertEqual(422, caught.exception.status)
                 self.assertIn("amount", str(caught.exception))
             for symbol in ("160000.SZ", "169999.SZ", "501999.SH", "501018.SZ", "161226.SH",
-                           "508000.SH", "123018.SZ", "204001.SH", "000300.SH", "399001.SZ"):
+                           "508000.SH", "204001.SH", "000300.SH", "399001.SZ"):
                 with self.subTest(contract=contract.__name__, symbol=symbol), self.assertRaises(contract.OrderError) as caught:
                     contract.normalize_order(request(symbol), "123")
                 self.assertEqual(422, caught.exception.status)
+        # Legacy HTTP bridge stays frozen and continues rejecting convertible bonds.
+        with self.assertRaises(legacy.OrderError) as caught:
+            legacy.normalize_order(request("123018.SZ", quantity=10, limit_price="118.325"), "123")
+        self.assertEqual(422, caught.exception.status)
+        # IPC bridge accepts public convertible bonds and rejects private/exchangeable/repo symbols.
+        self.assertEqual("123018.SZ", ipc.normalize_order(
+            request("123018.SZ", quantity=10, limit_price="118.325"), "123")["symbol"])
+        for symbol in ("110801.SH", "118801.SH", "124001.SZ", "120001.SZ", "132001.SH", "204001.SH"):
+            with self.subTest(ipc_rejected_symbol=symbol), self.assertRaises(ipc.OrderError) as caught:
+                ipc.normalize_order(request(symbol, quantity=10, limit_price="118.325"), "123")
+            self.assertEqual(422, caught.exception.status)
 
     def test_lof_does_not_relax_limit_or_direct_contract(self):
         for contract in (ipc, legacy):

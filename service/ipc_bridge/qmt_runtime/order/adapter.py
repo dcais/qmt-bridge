@@ -5,7 +5,9 @@ import math
 import re
 from decimal import Decimal, InvalidOperation
 
-from service.ipc_bridge.ipc_protocol.order_common import OrderError, copy_json, parse_timestamp, qmt_invoke
+from service.ipc_bridge.ipc_protocol.order_common import (
+    OrderError, copy_json, parse_timestamp, qmt_invoke, resolve_broker_unit_spec,
+)
 
 from service.ipc_bridge.ipc_protocol.order_queries import MAX_HISTORY_DATE_DAYS, qmt_history_capabilities
 
@@ -281,8 +283,8 @@ class QmtAdapter(object):
         return qmt_invoke(self.logger, name, function, args=args,
                           parameters=parameters, correlation=context)
 
-    def resolve(self, request, remark):
-        result = self._resolve_base(request, remark)
+    def resolve(self, request, remark, unit_spec=None):
+        result = self._resolve_base(request, remark, unit_spec=unit_spec)
         if request["execution"]["type"] == "SMART":
             smart = request["execution"]
             algorithms = [smart["algorithm"]]
@@ -291,7 +293,7 @@ class QmtAdapter(object):
             self._resolve_smart(result, smart, remark, data)
         return result
 
-    def _resolve_base(self, request, remark):
+    def _resolve_base(self, request, remark, unit_spec=None):
         if not isinstance(request, dict):
             _qmt_error("INVALID_ORDER", "normalized request must be an object", 400)
         account = request.get("account_id")
@@ -311,6 +313,25 @@ class QmtAdapter(object):
                 pr_type = _qmt_market[market][request["market_type"]]
             except (KeyError, TypeError):
                 _qmt_error("INVALID_MARKET_TYPE", "market instruction is unsupported for exchange")
+        resolved_spec = None
+        if basket:
+            volume = 1
+        elif "amount" in request:
+            volume = float(request["amount"])
+        else:
+            resolved_spec = (copy_json(unit_spec) if isinstance(unit_spec, dict)
+                             else resolve_broker_unit_spec(request["symbol"]))
+            divisor = resolved_spec.get("submit_divisor")
+            requested_qty = request["quantity"]
+            if (isinstance(divisor, bool) or not isinstance(divisor, int) or divisor <= 0
+                    or isinstance(requested_qty, bool) or not isinstance(requested_qty, int)
+                    or requested_qty <= 0 or requested_qty % divisor != 0):
+                _qmt_error(
+                    "INVALID_UNIT_QUANTITY",
+                    "quantity {0} is not divisible by broker submit_divisor {1}".format(requested_qty, divisor),
+                    422,
+                )
+            volume = requested_qty // divisor
         result = {"function": {"DIRECT": "passorder", "SLICED": "algo_passorder",
                                "SMART": "smart_algo_passorder"}[execution],
                   "opType": 35 if basket else (23 if request["side"] == "BUY" else 24),
@@ -320,8 +341,15 @@ class QmtAdapter(object):
                   "prType": pr_type,
                   "price": float(request["limit_price"]) if request["price_type"] == "LIMIT" else
                            float(request["protection_price"]) if "protection_price" in request else 0.0,
-                  "volume": 1 if basket else float(request["amount"]) if "amount" in request else request["quantity"],
+                  "volume": volume,
                   "strategyName": _qmt_strategy_name, "quickTrade": 2, "userOrderId": remark}
+        if (resolved_spec is not None
+                and (resolved_spec.get("instrument_kind") == "CB" or resolved_spec.get("submit_divisor", 1) != 1)):
+            result["requested_quantity"] = request["quantity"]
+            result["instrument_kind"] = resolved_spec.get("instrument_kind")
+            result["quantity_unit"] = resolved_spec.get("external_unit")
+            result["broker_quantity_unit"] = resolved_spec.get("broker_submit_unit")
+            result["broker_unit_multiplier"] = resolved_spec.get("submit_divisor")
         # 认领持久任务前确认目标函数存在，避免已知不可执行任务进入提交不明状态。
         self._require(result["function"])
         if execution == "SLICED":
@@ -366,7 +394,7 @@ class QmtAdapter(object):
             _qmt_error("INVALID_ORDER", "order must be an object", 400)
         if stage == "RESOLVE":
             request = order.get("request")
-            result = self._resolve_base(request, order.get("remark"))
+            result = self._resolve_base(request, order.get("remark"), unit_spec=order.get("unit_spec"))
             if request["execution"]["type"] == "SMART":
                 return {"stage": "SMART", "updates": {}}
             return {"stage": "BASKET_GET" if order.get("order_type") == "BASKET" else None,
@@ -375,7 +403,7 @@ class QmtAdapter(object):
             request = order.get("request")
             if not isinstance(request, dict) or request.get("execution", {}).get("type") != "SMART":
                 _qmt_error("INVALID_PREPARE_STAGE", "SMART stage needs SMART request", 400)
-            result = self._resolve_base(request, order.get("remark"))
+            result = self._resolve_base(request, order.get("remark"), unit_spec=order.get("unit_spec"))
             smart = request["execution"]
             algorithms = [smart["algorithm"]]
             data = self.snapshot(self._call("get_smart_algo_param", (algorithms,),

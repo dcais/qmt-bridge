@@ -276,6 +276,38 @@ class QmtAdapterTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             self.adapter.query("deal", "20260927", "20260928")
 
+    def test_convertible_bond_direct_limit_and_unit_divisor_guard(self):
+        request = self.direct_request(symbol="113050.SH", side="BUY", quantity=20,
+                                      price_type="LIMIT", limit_price="118.325")
+        frozen = self.adapter.resolve(request, "cb-1")
+        self.assertEqual("passorder", frozen["function"])
+        self.assertEqual((23, 1101, "123", "113050.SH", 11, 118.325, 20),
+                         tuple(frozen[k] for k in ("opType", "orderType", "accountid", "orderCode", "prType", "price", "volume")))
+        self.assertEqual("CB", frozen["instrument_kind"])
+        self.assertEqual("BOND", frozen["quantity_unit"])
+        self.assertEqual(20, frozen["requested_quantity"])
+        self.assertEqual(1, frozen["broker_unit_multiplier"])
+        order = self.order(request, "cb-1")
+        self.adapter.submit(order)
+        self.assertEqual("passorder", self.calls[-1][0])
+        self.assertEqual(11, len(self.calls[-1][1]))
+        self.assertEqual((23, 1101, "123", "113050.SH", 11, 118.325, 20), self.calls[-1][1][:7])
+        branch_b = {
+            "instrument_kind": "CB", "external_unit": "BOND", "broker_submit_unit": "LOT_10_BONDS",
+            "submit_divisor": 10, "order_report_multiplier": 10, "deal_report_multiplier": 10,
+            "deal_price_amount_multiplier": 10, "position_multiplier": 10,
+        }
+        frozen_b = self.adapter._resolve_base(request, "cb-b", unit_spec=branch_b)
+        self.assertEqual(2, frozen_b["volume"])
+        self.assertEqual(20, frozen_b["requested_quantity"])
+        self.assertEqual("LOT_10_BONDS", frozen_b["broker_quantity_unit"])
+        self.assertEqual(10, frozen_b["broker_unit_multiplier"])
+        bad_request = dict(request, quantity=15)
+        with self.assertRaises(OrderError) as caught:
+            self.adapter._resolve_base(bad_request, "cb-bad", unit_spec=branch_b)
+        self.assertEqual(422, caught.exception.status)
+        self.assertEqual("INVALID_UNIT_QUANTITY", caught.exception.code)
+
     def test_passorder_error_callback_snapshot_correlates_remark(self):
         class PassorderArguments(object):
             accountID = "123"

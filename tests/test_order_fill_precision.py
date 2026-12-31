@@ -308,6 +308,52 @@ class FillPrecisionTests(unittest.TestCase):
                     candidate, 'deal', dict(stripped_cb, **bad_change), 'callback'))
                 self.assertTrue(candidate['unassociated_evidence'])
 
+    def test_cb_three_decimal_cent_precision_across_1x_and_10x_unit_specs(self):
+        from service.ipc_bridge.ipc_protocol import order_common
+        from service.ipc_bridge.order import state
+        from unittest.mock import patch
+
+        for mult, raw_qty, price, cb_amt, q_amt in (
+            (1, 3, 118.325, '354.975', '354.98'),
+            (10, 1, 118.325, '1183.2500000000002', '1183.25'),
+            (10, 1, 118.3255, '1183.255', '1183.26'),
+        ):
+            spec = {
+                'instrument_kind': 'CB', 'external_unit': 'BOND',
+                'broker_submit_unit': 'BOND' if mult == 1 else 'LOT_10_BONDS',
+                'submit_divisor': mult, 'order_report_multiplier': mult,
+                'deal_report_multiplier': mult, 'deal_price_amount_multiplier': mult,
+                'position_multiplier': mult,
+            }
+            for query_first in (False, True):
+                with self.subTest(mult=mult, price=price, query_first=query_first):
+                    with patch.dict(order_common.BROKER_UNIT_SPECS, {('CB', 'SH'): spec}):
+                        doc = order_common.new_order_document({
+                            'client_order_id': 'cb-prec', 'account_id': 'acct', 'order_type': 'SINGLE',
+                            'sizing_type': 'QUANTITY', 'symbol': '113050.SH', 'side': 'BUY',
+                            'quantity': raw_qty * mult, 'price_type': 'LIMIT', 'limit_price': '119.000',
+                            'execution': {'type': 'DIRECT'},
+                        })
+                    cb = {
+                        'm_strTradeID': 'cb-fill-1', 'm_nVolume': raw_qty, 'm_dPrice': price,
+                        'm_dTradeAmount': cb_amt, 'm_strOrderSysID': 'cb-o1',
+                        'm_strInstrumentID': '113050', 'm_nOffsetFlag': 48,
+                        'm_strExchangeID': 'SH', 'm_strTradeDate': '20261231',
+                        'm_strAccountID': doc['account_id'], 'm_strRemark': doc['remark'],
+                        'm_nTaskId': 1, 'm_nOrderStrategyType': 100,
+                    }
+                    q = dict(cb, m_dTradeAmount=q_amt, m_nOrderStrategyType=200)
+                    first_raw, first_src = (q, 'query') if query_first else (cb, 'callback')
+                    second_raw, second_src = (cb, 'callback') if query_first else (q, 'query')
+                    self.assertTrue(state.apply_observation(doc, 'deal', first_raw, first_src))
+                    before = copy.deepcopy(doc)
+                    self.assertFalse(state.apply_observation(doc, 'deal', second_raw, second_src))
+                    self.assertEqual(doc, before)
+                    self.assertEqual(doc['fills'][0]['quantity'], raw_qty * mult)
+                    self.assertEqual(doc['fills'][0]['raw_quantity'], raw_qty)
+                    self.assertEqual(doc['fills'][0]['broker_unit_multiplier'], mult)
+                    self.assertFalse(doc.get('unassociated_evidence'))
+
 
 if __name__ == '__main__':
     unittest.main()

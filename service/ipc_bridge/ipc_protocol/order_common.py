@@ -10,6 +10,59 @@ import uuid
 from decimal import Decimal
 
 
+_ORDER_SYMBOL_PATTERN = re.compile(r"^[0-9]{6}\.(SH|SZ|BJ)$")
+STOCK_SUPPORTED_PREFIXES = {
+    "SH": ("600", "601", "603", "605", "688"),
+    "SZ": ("000", "001", "002", "003", "300", "301"),
+    "BJ": ("430", "830", "831", "832", "833", "834", "835",
+           "836", "837", "838", "839", "870", "871", "872",
+           "873", "874", "875", "876", "877", "878", "879",
+           "880", "920"),
+}
+ETF_SUPPORTED_PREFIXES = {
+    "SH": ("510", "511", "512", "513", "514", "515",
+           "516", "517", "518", "519", "520", "521",
+           "522", "523", "524", "525", "526", "527",
+           "528", "529", "560", "561", "562", "563",
+           "588", "589"),
+    "SZ": ("159",),
+    "BJ": (),
+}
+CB_SUPPORTED_PREFIXES = {
+    "SH": ("110", "111", "113", "118"),
+    "SZ": ("123", "127", "128"),
+    "BJ": (),
+}
+CB_EXCLUDED_PREFIXES = {
+    "SH": ("1108", "1188"),
+    "SZ": ("124",),
+    "BJ": (),
+}
+# 外部契约恒定按张(BOND)；内部乘数默认分支 A(全 1)，待 Phase 0 实测确认或切换分支 B。
+BROKER_UNIT_SPECS = {
+    ("CB", "SH"): {
+        "instrument_kind": "CB",
+        "external_unit": "BOND",
+        "broker_submit_unit": "BOND",
+        "submit_divisor": 1,
+        "order_report_multiplier": 1,
+        "deal_report_multiplier": 1,
+        "deal_price_amount_multiplier": 1,
+        "position_multiplier": 1,
+    },
+    ("CB", "SZ"): {
+        "instrument_kind": "CB",
+        "external_unit": "BOND",
+        "broker_submit_unit": "BOND",
+        "submit_divisor": 1,
+        "order_report_multiplier": 1,
+        "deal_report_multiplier": 1,
+        "deal_price_amount_multiplier": 1,
+        "position_multiplier": 1,
+    },
+}
+
+
 class OrderError(Exception):
     def __init__(self, status, code, message):
         super(OrderError, self).__init__(message)
@@ -235,11 +288,64 @@ def copy_json(value):
     return copy.deepcopy(value)
 
 
+def is_supported_cb_symbol(symbol):
+    if not isinstance(symbol, str) or not _ORDER_SYMBOL_PATTERN.match(symbol):
+        return False
+    code, exchange = symbol.split(".")
+    if code.startswith(CB_EXCLUDED_PREFIXES[exchange]):
+        return False
+    return code.startswith(CB_SUPPORTED_PREFIXES[exchange])
+
+
+def classify_instrument_kind(symbol, lof_symbols=None):
+    if not isinstance(symbol, str) or not _ORDER_SYMBOL_PATTERN.match(symbol):
+        return None
+    code, exchange = symbol.split(".")
+    if code == "000000":
+        return None
+    if code.startswith(STOCK_SUPPORTED_PREFIXES[exchange]):
+        return "STOCK"
+    if code.startswith(ETF_SUPPORTED_PREFIXES[exchange]):
+        return "ETF"
+    if is_supported_cb_symbol(symbol):
+        return "CB"
+    if lof_symbols is not None and symbol in lof_symbols:
+        return "LOF"
+    return None
+
+
+def resolve_broker_unit_spec(symbol, instrument_kind=None):
+    exchange = None
+    if isinstance(symbol, str) and "." in symbol:
+        exchange = symbol.rsplit(".", 1)[1].upper()
+    kind = instrument_kind if instrument_kind is not None else classify_instrument_kind(symbol)
+    if (kind, exchange) in BROKER_UNIT_SPECS:
+        return copy_json(BROKER_UNIT_SPECS[(kind, exchange)])
+    if kind == "STOCK":
+        unit = "SHARE"
+    elif kind == "CB":
+        unit = "BOND"
+    else:
+        unit = "UNIT"
+    return {
+        "instrument_kind": kind if kind is not None else "UNKNOWN",
+        "external_unit": unit,
+        "broker_submit_unit": unit,
+        "submit_divisor": 1,
+        "order_report_multiplier": 1,
+        "deal_report_multiplier": 1,
+        "deal_price_amount_multiplier": 1,
+        "position_multiplier": 1,
+    }
+
+
 def new_order_document(request):
     order_id = str(uuid.uuid4())
     token = "qb" + uuid.uuid4().hex[:20]
     now = iso_datetime()
     single = request["order_type"] == "SINGLE"
+    cb_spec = (resolve_broker_unit_spec(request["symbol"], instrument_kind="CB")
+               if single and is_supported_cb_symbol(request.get("symbol")) else None)
     members = [{"item_id": "single", "symbol": request["symbol"], "side": request["side"],
                 "quantity": request.get("quantity"), "amount": request.get("amount")}] if single else copy_json(request["items"])
     for member in members:
@@ -247,21 +353,28 @@ def new_order_document(request):
         member.update({"requested_quantity": member.get("quantity"), "requested_amount": member.get("amount"),
                        "filled_quantity": 0, "filled_amount": "0", "open_quantity": 0,
                        "cancelled_quantity": 0, "execution_status": "NOT_STARTED", "error": None})
-    return {"order_id": order_id, "client_order_id": request["client_order_id"],
-            "account_id": request["account_id"], "account_type": "STOCK", "order_type": request["order_type"],
-            "request": copy_json(request), "request_hash": fingerprint(request), "contract_version": 1,
-            "resolved_request": None, "remark": token, "basket_name": None if single else token,
-            "basket_state": "NONE" if single else "PENDING", "basket_cleanup_eligible": False,
-            "submission_status": "QUEUED", "execution_status": "NOT_STARTED", "cancel_status": "NONE",
-            "cancel_requested": False, "active_cancel_request_id": None, "version": 1,
-            "created_at": now, "updated_at": now, "submit_before": request.get("submit_before"),
-            "requested_quantity": request.get("quantity") if single else None,
-            "requested_amount": request.get("amount") if single else None,
-            "filled_quantity": 0 if single else None, "filled_amount": "0" if single else None,
-            "open_quantity": 0 if single else None, "cancelled_quantity": 0 if single else None,
-            "items": members, "qmt_tasks": [], "qmt_orders": [], "fills": [], "attempts": [],
-            "cancel_requests": [], "sync_status": "PENDING", "last_reconciled_at": None,
-            "reconcile_requested": False, "error": None}
+        if cb_spec is not None:
+            member.update({"instrument_kind": "CB", "quantity_unit": cb_spec["external_unit"],
+                           "unit_spec": copy_json(cb_spec)})
+    document = {"order_id": order_id, "client_order_id": request["client_order_id"],
+                "account_id": request["account_id"], "account_type": "STOCK", "order_type": request["order_type"],
+                "request": copy_json(request), "request_hash": fingerprint(request), "contract_version": 1,
+                "resolved_request": None, "remark": token, "basket_name": None if single else token,
+                "basket_state": "NONE" if single else "PENDING", "basket_cleanup_eligible": False,
+                "submission_status": "QUEUED", "execution_status": "NOT_STARTED", "cancel_status": "NONE",
+                "cancel_requested": False, "active_cancel_request_id": None, "version": 1,
+                "created_at": now, "updated_at": now, "submit_before": request.get("submit_before"),
+                "requested_quantity": request.get("quantity") if single else None,
+                "requested_amount": request.get("amount") if single else None,
+                "filled_quantity": 0 if single else None, "filled_amount": "0" if single else None,
+                "open_quantity": 0 if single else None, "cancelled_quantity": 0 if single else None,
+                "items": members, "qmt_tasks": [], "qmt_orders": [], "fills": [], "attempts": [],
+                "cancel_requests": [], "sync_status": "PENDING", "last_reconciled_at": None,
+                "reconcile_requested": False, "error": None}
+    if cb_spec is not None:
+        document.update({"instrument_kind": "CB", "quantity_unit": cb_spec["external_unit"],
+                         "unit_spec": copy_json(cb_spec)})
+    return document
 
 
 def public_order(document, replayed=None):

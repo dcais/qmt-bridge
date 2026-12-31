@@ -193,7 +193,7 @@ QMT 策略不包含 DDL；外部后台启动先检查固定 schema 内的关键�
 
 新增写命令只接受 POST UTF-8 JSON；`GET /submit_order` 和 `GET /cancel_order` 返回 405。`POST /submit_order` 至少包含 `client_order_id`、`account_id`、`order_type`、`sizing_type`、`execution`、`price_type`。`client_order_id` 是调用方持久幂等键。账户必须与外部配置及 QMT 策略绑定的账户一致。`strategy_id` 是可选非空字符串。`submit_before` 可选，若给出必须是带时区的 ISO 8601 时间。订单一旦被受理即冻结标准化请求；同键同内容重试返回原单，同键不同内容返回 409 / `IDEMPOTENCY_CONFLICT`。HTTP `202` 只表示 PostgreSQL 已受理。
 
-单票例子（数量为股或 ETF 份，不乘 100）：
+单票例子（数量为股、ETF/LOF 份或可转债张；股票与 ETF/LOF 不乘 100，可转债对外统一按张并在必要时于适配层按单源规格做内部单位换算）：
 
 ```http
 POST /submit_order
@@ -202,7 +202,16 @@ Content-Type: application/json
 {"client_order_id":"buy-20260926-001","account_id":"<account>","order_type":"SINGLE","sizing_type":"QUANTITY","symbol":"600000.SH","side":"BUY","quantity":100,"execution":{"type":"DIRECT"},"price_type":"LIMIT","limit_price":"10.25"}
 ```
 
-单票 `sizing_type=QUANTITY` 须给 `quantity`，`sizing_type=AMOUNT` 须给人民币十进制字符串 `amount`；当前仅股票单票允许金额，ETF 金额单被拒绝。`price_type=QUOTE` 使用 `quote_type`（`LATEST`、`OWN_BEST`、`OPPONENT_BEST`、`FAR_LIMIT`）。`price_type=MARKET` 在 DIRECT/SLICED 中使用交易所适用的业务枚举 `market_type`，如 `BEST5_IOC`；不接受 QMT 数字代码。SH/BJ 须指定十进制字符串 `protection_price`，SZ 不接受此字段。`LIMIT` 不支持篮子；`MARKET` 篮子仅允许 SMART，SMART 不支持 `QUOTE`。这些是 bridge 当前合同，不代表交易所规则。非法或不支持组合返回 400/422 的 `INVALID_ORDER`。
+单票 `sizing_type=QUANTITY` 须给 `quantity`，`sizing_type=AMOUNT` 须给人民币十进制字符串 `amount`；金额单按严格白名单仅允许股票（`STOCK`）单票，ETF、LOF 与可转债金额单均返回 422 拒绝。`price_type=QUOTE` 使用 `quote_type`（`LATEST`、`OWN_BEST`、`OPPONENT_BEST`、`FAR_LIMIT`）。`price_type=MARKET` 在 DIRECT/SLICED 中使用交易所适用的业务枚举 `market_type`，如 `BEST5_IOC`；不接受 QMT 数字代码。SH/BJ 须指定十进制字符串 `protection_price`，SZ 不接受此字段。`LIMIT` 不支持篮子；`MARKET` 篮子仅允许 SMART，SMART 不支持 `QUOTE`。这些是 bridge 当前合同，不代表交易所规则。非法或不支持组合返回 400/422 的 `INVALID_ORDER`。
+
+### 可转债支持（仅 IPC Bridge 链路）
+
+可转债买卖为 `service/ipc_bridge`（`strategies/ipc_order.py` / `strategies/ipc_unified.py`）专属能力；旧 HTTP 链路 `order_bridge/*` 与 `strategies/http_order.py` 保持冻结并继续拒绝可转债代码（如 `123018.SZ`）。
+
+- **标的识别**：单一事实源位于 `service/ipc_bridge/ipc_protocol/order_common.py`，采用「公募号段白名单 + 定向债子段排除」：`SH` 放行 `110`/`111`/`113`/`118` 并排除 `1108`/`1188`；`SZ` 放行 `123`/`127`/`128` 并排除 `124`；`BJ` 为空。号段匹配不证明标的当前在市或可交易。
+- **首期委托门禁（Fail-Closed）**：仅放行 `SINGLE + QUANTITY + DIRECT + LIMIT`；`BASKET`、`AMOUNT`、`SLICED`、`SMART`、`QUOTE`、`MARKET` 一律返回 HTTP 422 `INVALID_ORDER`。
+- **价格与数量口径**：全链路对外统一按 **张（`BOND`）** 计量，报价步长严格为 `0.001` 元，买入与卖出均须为 `10` 张整数倍且单笔上限 `100,000` 张（首期 `sell_odd_lot_supported=false`）。订单创建时将 `instrument_kind="CB"`、`quantity_unit="BOND"` 与 `unit_spec` 冻结写入文档，无需变更 PostgreSQL DDL。
+- **能力探测与持仓归一化**：`/capabilities` 新增顶层 `convertible_bond_v1` 块与 `supported_symbol_prefixes.cb`，`phase0_broker_verified` 在真实券商实测签认前保持 `false`。`/positions` 与 `/positions_evidence_v1.raw` 保持 QMT 原始 `m_` 字段不变；`/positions_evidence_v1` 新增顶层 `normalized_positions` 列表提供按张归一化持仓。升级时须同步更新 QMT 策略文件（`ipc_order.py` / `ipc_unified.py`）与外部 `service.ipc_bridge`。
 
 MARKET 枚举：SH/BJ 为 `BEST5_IOC`、`BEST5_TO_LIMIT`、`OPPONENT_BEST`、`OWN_BEST`；SZ 为 `BEST5_IOC`、`OPPONENT_BEST`、`OWN_BEST`、`IOC`、`FOK`。SH/BJ `protection_price` 允许十进制字符串零到 9999，具体 QMT/交易所适用性仍需模拟盘核对。
 

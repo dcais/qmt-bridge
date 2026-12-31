@@ -77,7 +77,8 @@ class OrderContractTests(unittest.TestCase):
     def test_quantity_and_symbol_class_bounds(self):
         with self.assertRaises(OrderError):
             normalize_order(self.base(quantity=2147483648), "123")
-        for symbol in ("123018.SZ", "204001.SH", "000300.SH", "399001.SZ", "689001.SH"):
+        for symbol in ("110801.SH", "118801.SH", "124001.SZ", "120001.SZ", "132001.SH",
+                       "204001.SH", "000300.SH", "399001.SZ", "689001.SH"):
             with self.subTest(symbol=symbol), self.assertRaises(OrderError) as caught:
                 normalize_order(self.base(symbol=symbol), "123")
             self.assertEqual(422, caught.exception.status)
@@ -85,6 +86,11 @@ class OrderContractTests(unittest.TestCase):
                        "000001.SZ", "301001.SZ", "159919.SZ", "920001.BJ"):
             with self.subTest(symbol=symbol):
                 self.assertEqual(symbol, normalize_order(self.base(symbol=symbol), "123")["symbol"])
+        for symbol in ("110059.SH", "113050.SH", "118001.SH", "123018.SZ", "127015.SZ", "128039.SZ"):
+            with self.subTest(cb_symbol=symbol):
+                cb_order = self.base(symbol=symbol, quantity=10, price_type="LIMIT", limit_price="118.325")
+                cb_order.pop("quote_type")
+                self.assertEqual(symbol, normalize_order(cb_order, "123")["symbol"])
 
     def test_sliced_enums_and_active_time_trigger(self):
         schema = capabilities()["executions"]["SLICED"]["param_schema"]

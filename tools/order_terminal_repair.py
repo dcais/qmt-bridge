@@ -28,7 +28,8 @@ from service.ipc_bridge.order.state import (apply_observation, observation_ident
                                 mark_reconciled, reconcile_pending, recompute_order,
                                 state_execution_finished, state_reconciliation_facts,
                                 is_order_active, state_value, state_fill_cent_precision,
-                                state_float_representation_equal, state_nonnegative_decimal,
+                                state_float_representation_equal, state_item_unit_spec,
+                                state_nonnegative_decimal,
                                 state_order_rounded_avg_price_replay)  # noqa: E402
 from tools.order_admin import config_from_args  # noqa: E402
 from service.ipc_bridge.order.event_correction import correction_source_refs, correction_notice  # noqa: E402
@@ -331,15 +332,24 @@ def prove_equivalent_evidence(checkpoint, evidence, observations, fill_precision
                  if row.get("fill_key") == [ids["trading_day"], ids["market"], ids.get("trade_id")]]
         require(len(fills) == 1 and fills[0].get("qmt_order_id") == ids["qmt_order_id"]
                 and fills[0].get("item_id") == order.get("item_id"), "fill identity differs")
+        item = next((entry for entry in checkpoint.get("items", ())
+                     if entry.get("item_id") == fills[0].get("item_id")), None)
+        deal_mult = state_item_unit_spec(checkpoint, item)["deal_report_multiplier"]
         try:
             amount = Decimal(str(state_value(raw, "amount", "filled_amount", "m_dTradeAmount")))
             delta = abs(amount - Decimal(fills[0]["amount"]))
-            quantity = Decimal(str(state_value(raw, "quantity", "filled_quantity", "m_nVolume")))
+            raw_qty = state_value(raw, "quantity", "filled_quantity", "m_nVolume")
+            quantity = None if isinstance(raw_qty, bool) else Decimal(str(raw_qty))
+            fill_qty = fills[0].get("quantity")
             equivalent = (amount.is_finite() and amount >= 0 and delta.is_finite()
                           and (delta <= Decimal("0.001")
                                or (fill_precision and state_fill_cent_precision(
                                    checkpoint, fills[0], raw, evidence["source"])))
-                          and quantity == fills[0]["quantity"])
+                          and isinstance(deal_mult, int) and not isinstance(deal_mult, bool) and deal_mult > 0
+                          and quantity is not None and quantity.is_finite()
+                          and quantity > 0 and quantity == quantity.to_integral_value()
+                          and isinstance(fill_qty, int) and not isinstance(fill_qty, bool)
+                          and quantity * Decimal(deal_mult) == Decimal(fill_qty))
         except (InvalidOperation, ValueError, TypeError):
             equivalent = False
         require(equivalent, "fill economics do not satisfy approved amount rule"

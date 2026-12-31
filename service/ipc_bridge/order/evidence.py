@@ -8,7 +8,15 @@ import math
 import os
 import time
 
-from service.ipc_bridge.ipc_protocol.order_common import OrderError
+from service.ipc_bridge.ipc_protocol.order_common import (
+    OrderError,
+    classify_instrument_kind,
+    resolve_broker_unit_spec,
+)
+from .lof_catalog import LOF_SYMBOLS
+
+
+_EVIDENCE_EXCHANGE_ALIASES = {'SSE': 'SH', 'SHSE': 'SH', 'SZSE': 'SZ', 'BSE': 'BJ', 'BJSE': 'BJ'}
 
 
 def evidence_capabilities():
@@ -49,7 +57,89 @@ def evidence_sample(kind, account_id, account_type, raw, started_at, finished_at
             frozen=evidence_asset(raw, 'm_dFrozenCash', 'QMT frozen funds'),
             cash=dict(value=None, source_field=None, meaning='total cash is unverified; not inferred from balance or available'),
             currency=None, logical_allocation='TRADENEST_OWNED')
+    elif kind == 'positions':
+        result['normalized_positions'] = evidence_normalized_positions(raw)
     return result
+
+
+def _evidence_position_symbol(row):
+    if not isinstance(row, dict):
+        return None
+    market = None
+    for key in ('market', 'm_strExchangeID'):
+        value = row.get(key)
+        if isinstance(value, str) and value.strip():
+            market = _EVIDENCE_EXCHANGE_ALIASES.get(value.strip().upper(), value.strip().upper())
+            break
+    symbol = None
+    for key in ('symbol', 'm_strInstrumentID', 'm_stockCode'):
+        value = row.get(key)
+        if isinstance(value, str) and value.strip():
+            symbol = value.strip()
+            break
+    if not symbol:
+        return None
+    if '.' in symbol:
+        code, exchange = symbol.rsplit('.', 1)
+        exchange = _EVIDENCE_EXCHANGE_ALIASES.get(exchange.upper(), exchange.upper())
+        return code + '.' + exchange if code and exchange else symbol
+    if not market:
+        stock_code = row.get('m_stockCode')
+        if isinstance(stock_code, str) and '.' in stock_code.strip():
+            code, exchange = stock_code.strip().rsplit('.', 1)
+            if code == symbol and exchange:
+                market = _EVIDENCE_EXCHANGE_ALIASES.get(exchange.upper(), exchange.upper())
+    if market:
+        return symbol + '.' + market
+    return symbol
+
+
+def _evidence_position_quantity(row, *fields):
+    if not isinstance(row, dict):
+        return None
+    for field in fields:
+        value = row.get(field)
+        if value is None or isinstance(value, bool):
+            continue
+        if isinstance(value, int):
+            return value
+        if isinstance(value, float) and math.isfinite(value):
+            return int(value) if value.is_integer() else value
+    return None
+
+
+def evidence_normalized_positions(raw):
+    if not isinstance(raw, (list, tuple)):
+        return []
+    normalized = []
+    for row in raw:
+        symbol = _evidence_position_symbol(row)
+        kind = classify_instrument_kind(symbol, LOF_SYMBOLS) if symbol else None
+        spec = resolve_broker_unit_spec(symbol, instrument_kind=kind)
+        multiplier = spec.get('position_multiplier', 1)
+        if isinstance(multiplier, bool) or not isinstance(multiplier, int) or multiplier <= 0:
+            multiplier = 1
+        raw_volume = _evidence_position_quantity(row, 'm_nVolume', 'volume')
+        raw_can_use = _evidence_position_quantity(row, 'm_nCanUseVolume', 'can_use_volume')
+        external_unit = spec.get('external_unit') or 'UNIT'
+        if multiplier == 1:
+            broker_unit = external_unit
+        else:
+            submit_unit = spec.get('broker_submit_unit')
+            broker_unit = (submit_unit if submit_unit and submit_unit != external_unit
+                           else 'LOT_{0}_{1}S'.format(multiplier, external_unit))
+        normalized.append({
+            'symbol': symbol,
+            'instrument_kind': spec.get('instrument_kind') or 'UNKNOWN',
+            'quantity_unit': external_unit,
+            'volume': raw_volume * multiplier if raw_volume is not None else None,
+            'can_use_volume': raw_can_use * multiplier if raw_can_use is not None else None,
+            'raw_volume': raw_volume,
+            'raw_can_use_volume': raw_can_use,
+            'broker_quantity_unit': broker_unit,
+            'broker_unit_multiplier': multiplier,
+        })
+    return normalized
 
 
 def evidence_asset(raw, field, meaning):

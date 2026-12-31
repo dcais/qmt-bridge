@@ -1,5 +1,12 @@
 # ORDER 本地验收记录
 
+## 可转债支持（Phase 1A Stage 1，2026-12-31）
+
+- 仅在主链路 `service/ipc_bridge` 开放沪深公募可转债买卖（`SH: 110/111/113/118` 排除 `1108/1188`；`SZ: 123/127/128` 排除 `124`；`BJ: ()`）；旧 `order_bridge/*` 与 `strategies/http_order.py` 保持冻结并继续拒绝 `123018.SZ`。
+- 外部契约全链路统一按张（`BOND`），首期仅放行 `SINGLE + QUANTITY + DIRECT + LIMIT`，强制 `0.001` 元报价步长与 `10..100000` 的 `10` 张步长（买卖一致，`sell_odd_lot_supported=false`），金额单加固为 `STOCK` 严格白名单，PostgreSQL 零 DDL 变更。
+- 单源单位规格表 `BROKER_UNIT_SPECS` 默认按分支 A（全 `1` 乘数）初始化，并经离线单测参数化覆盖分支 A（1x）与分支 B（10x）全链路（适配层整除断言、成交/委托/均价回放/精度归并、`/positions_evidence_v1.normalized_positions`）。
+- `/capabilities.convertible_bond_v1.phase0_broker_verified` 保持 `false`，直到在 `staging 7777` 与实盘柜台完成 P0-2/P0-3 下单实测签认；离线测试与隔离 PG 验收不替代真实券商模拟盘或实盘验收。
+
 ## 当前部署与验证入口（2026-10-10）
 
 新增 IPC 方案源码为 `service/ipc_bridge`，外部启动命令为 `python -m service.ipc_bridge`，
